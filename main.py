@@ -1,8 +1,12 @@
 import os
 import sys
+from pathlib import Path
 
 import discord
 from discord import app_commands
+
+BANNER_PATH = Path(__file__).parent / "assets" / "willkommen.png"
+BANNER_NAME = "willkommen.png"
 
 TOKEN = os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN")
 
@@ -56,9 +60,15 @@ def build_welcome_embed(member: discord.abc.User, guild: discord.Guild) -> disco
         ),
         inline=False,
     )
+    embed.set_image(url=f"attachment://{BANNER_NAME}")
     embed.set_thumbnail(url=member.display_avatar.url)
     embed.set_footer(text=f"Viel Spaß auf Wien RP! 🇦🇹 • Du bist Mitglied Nr. {guild.member_count}")
     return embed
+
+
+def banner_file() -> discord.File:
+    # Pro Nachricht ein neues File-Objekt, ein File kann nur einmal gesendet werden.
+    return discord.File(BANNER_PATH, filename=BANNER_NAME)
 
 
 def get_welcome_channel(guild: discord.Guild):
@@ -88,6 +98,7 @@ async def on_member_join(member: discord.Member):
         await channel.send(
             content=member.mention,
             embed=build_welcome_embed(member, member.guild),
+            file=banner_file(),
         )
     except discord.Forbidden:
         print(f"Keine Berechtigung, im Kanal {channel} zu schreiben.", flush=True)
@@ -98,7 +109,8 @@ async def on_member_join(member: discord.Member):
 @app_commands.guild_only()
 async def willkommen(interaction: discord.Interaction):
     await interaction.response.send_message(
-        embed=build_welcome_embed(interaction.user, interaction.guild)
+        embed=build_welcome_embed(interaction.user, interaction.guild),
+        file=banner_file(),
     )
 
 
