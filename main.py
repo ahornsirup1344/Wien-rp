@@ -1,9 +1,12 @@
 import os
 import sys
+import unicodedata
 from pathlib import Path
 
 import discord
 from discord import app_commands
+
+import roles_system
 
 ASSETS = Path(__file__).parent / "assets"
 WELCOME_BANNER = ASSETS / "willkommen.png"
@@ -12,20 +15,19 @@ LEAVE_BANNER = ASSETS / "tschuess.png"  # Optional: ohne Datei kommt der Abschie
 TOKEN = os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN")
 
 # --- Kanäle ---------------------------------------------------------------
-# Die Willkommensnachricht geht in den Kanal, dessen Name "einreisen" enthält
-# (Emojis und Trennzeichen im Namen stören nicht, z. B. "🛂｜einreisen").
-WELCOME_CHANNEL_NAME = "einreisen"
+# Die Willkommensnachricht geht in den Kanal "Eingereist". Namen werden normalisiert,
+# Sonderzeichen wie 『🛬』𝐄𝐢𝐧𝐠𝐞𝐫𝐞𝐢𝐬𝐭 werden also zu "eingereist".
+WELCOME_CHANNEL_NAME = "eingereis"
 
 # Feste ID des Einreisen-Kanals, hat Vorrang vor der Namenssuche. Lässt sich per
 # Umgebungsvariable WELCOME_CHANNEL_ID überschreiben.
 # Ohne Treffer wird zuletzt der System-Kanal des Servers genutzt.
 WELCOME_CHANNEL_ID = os.environ.get("WELCOME_CHANNEL_ID", "1513926561081069639")
 
-# Die Abschiedsnachricht geht in den Kanal, dessen Name "ausgereis" enthält
-# (passt auf "ausgereist" und "ausgereisst"). Optional per LEAVE_CHANNEL_ID festlegen.
+# Die Abschiedsnachricht geht in den Kanal "Ausgereist" (feste ID, Namenssuche als Ersatz).
 # Ohne Treffer wird nichts gesendet.
 LEAVE_CHANNEL_NAME = "ausgereis"
-LEAVE_CHANNEL_ID = os.environ.get("LEAVE_CHANNEL_ID")
+LEAVE_CHANNEL_ID = os.environ.get("LEAVE_CHANNEL_ID", "1513926561081069640")
 
 ROT_WEISS_ROT = 0xED2939
 
@@ -114,13 +116,19 @@ def banner_file(path: Path):
 
 
 # --- Kanäle finden --------------------------------------------------------
+def normalize(name: str) -> str:
+    """Macht aus 『🛬』𝐄𝐢𝐧𝐠𝐞𝐫𝐞𝐢𝐬𝐭 den Text 'eingereist' (Sonderzeichen und Emojis fallen weg)."""
+    text = unicodedata.normalize("NFKC", name).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
 def find_channel(guild: discord.Guild, channel_id, name_part: str):
     if channel_id and str(channel_id).isdigit():
         channel = guild.get_channel(int(channel_id))
         if channel is not None:
             return channel
     for channel in guild.text_channels:
-        if name_part in channel.name.lower():
+        if name_part in normalize(channel.name):
             return channel
     return None
 
@@ -142,14 +150,22 @@ def embed_kwargs(embed: discord.Embed, banner: Path) -> dict:
 
 
 # --- Events ---------------------------------------------------------------
+_panels_checked = False
+
+
 @client.event
 async def setup_hook():
+    roles_system.register(client, tree)
     await tree.sync()
 
 
 @client.event
 async def on_ready():
+    global _panels_checked
     print(f"Eingeloggt als {client.user} (ID: {client.user.id})", flush=True)
+    if not _panels_checked:  # on_ready kann bei Reconnects mehrfach feuern
+        _panels_checked = True
+        await roles_system.ensure_all_panels(client)
 
 
 @client.event
