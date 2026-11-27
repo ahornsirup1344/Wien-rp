@@ -3,9 +3,9 @@ import sys
 
 import discord
 
-TOKEN = os.environ.get("DISCORD_TOKEN")
+TOKEN = os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN")
 if not TOKEN:
-    sys.exit("DISCORD_TOKEN ist nicht gesetzt. Bitte als Umgebungsvariable eintragen.")
+    sys.exit("TOKEN ist nicht gesetzt. Bitte als Umgebungsvariable eintragen.")
 
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)

@@ -55,7 +55,7 @@ git push origin main
 - **Build-Befehl:** leer
 - **Startbefehl:** `python main.py`
 - **Bei einem Push:** Automatisch deployen
-- **Umgebungsvariablen:** `DISCORD_TOKEN` (nur in der Altare-Konsole eintragen)
+- **Umgebungsvariablen:** `TOKEN` (nur in der Altare-Konsole eintragen)
 
 ## Wichtig
 
