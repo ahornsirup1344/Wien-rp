@@ -10,7 +10,12 @@ BANNER_NAME = "willkommen.png"
 
 TOKEN = os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN")
 
-# Optional: ID des Willkommens-Kanals. Ohne Angabe wird der System-Kanal des Servers genutzt.
+# Die Willkommensnachricht geht in den Kanal, dessen Name "einreisen" enthält
+# (Emojis und Trennzeichen im Namen stören nicht, z. B. "🛂｜einreisen").
+WELCOME_CHANNEL_NAME = "einreisen"
+
+# Optional: feste Kanal-ID, hat Vorrang vor der Namenssuche.
+# Ohne Treffer wird zuletzt der System-Kanal des Servers genutzt.
 WELCOME_CHANNEL_ID = os.environ.get("WELCOME_CHANNEL_ID")
 
 ROT_WEISS_ROT = 0xED2939
@@ -75,6 +80,9 @@ def get_welcome_channel(guild: discord.Guild):
     if WELCOME_CHANNEL_ID and WELCOME_CHANNEL_ID.isdigit():
         channel = guild.get_channel(int(WELCOME_CHANNEL_ID))
         if channel is not None:
+            return channel
+    for channel in guild.text_channels:
+        if WELCOME_CHANNEL_NAME in channel.name.lower():
             return channel
     return guild.system_channel
 
