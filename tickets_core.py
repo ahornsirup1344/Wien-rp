@@ -162,7 +162,15 @@ def parse_hours(text: str) -> Hours:
 
 def hours_to_json(hours: Hours) -> dict[str, list[int] | None]:
     """JSON-tauglich: Wochentag als String-Schlüssel, Zeitfenster als Liste [Beginn, Ende]."""
-    return {str(day): (None if window is None else [window[0], window[1]]) for day, window in hours.items()}
+    result: dict[str, list[int] | None] = {}
+    for day, window in hours.items():
+        if window is None:
+            result[str(day)] = None
+        elif isinstance(window, (list, tuple)) and len(window) == 2:
+            result[str(day)] = [window[0], window[1]]
+        else:
+            raise ValueError(f"Tag {day}: Zeitfenster muss ein Paar (Beginn, Ende) sein")
+    return result
 
 
 def hours_from_json(raw) -> Hours | None:

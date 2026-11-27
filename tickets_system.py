@@ -81,9 +81,38 @@ def cfg_hours():
     return store.get_setting("hours")
 
 
+def team_role_problem(role) -> str | None:
+    """Warum die Rolle keine Team-Rolle sein darf (@everyone, von Discord/Integration verwaltet), sonst None."""
+    if role.is_default():
+        return "❌ @everyone kann keine Team-Rolle sein."
+    if role.managed:
+        return f"❌ {role.mention} wird von Discord/einer Integration verwaltet und kann keine Team-Rolle sein."
+    return None
+
+
+def ticket_overwrites(guild, user, role) -> dict:
+    """Rechte für einen Ticket-Kanal. Das Verbot für @everyone steht zuletzt, damit kein Eintrag
+    (auch nicht eine fälschlich gesetzte Team-Rolle) es ersetzen kann."""
+    view_perms = dict(view_channel=True, send_messages=True, read_message_history=True, attach_files=True)
+    overwrites = {
+        user: discord.PermissionOverwrite(**view_perms),
+        role: discord.PermissionOverwrite(**view_perms),
+        guild.me: discord.PermissionOverwrite(**view_perms, manage_channels=True, embed_links=True),
+    }
+    overwrites[guild.default_role] = discord.PermissionOverwrite(view_channel=False)
+    return overwrites
+
+
+def is_ticket_channel(channel) -> bool:
+    """Ticket-Kanal an der Support-Kategorie oder (auch nach einem Kategoriewechsel) am Topic '#T-…'."""
+    topic = getattr(channel, "topic", None) or ""
+    return getattr(channel, "category_id", None) == cfg_category_id() or topic.startswith("#T-")
+
+
 # Prüfung, Kanalerstellung und Speichern müssen zusammen passieren, sonst entstehen
 # bei zwei schnellen Klicks zwei Tickets.
 _create_lock = asyncio.Lock()
+_status_lock = asyncio.Lock()
 
 
 def _banner_file() -> discord.File | None:
@@ -237,6 +266,10 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
 
     role_id = store.role_id(category_key)
     role = guild.get_role(role_id) if role_id is not None else None
+    problem = team_role_problem(role) if role is not None else None
+    if problem is not None:
+        print(f"[tickets] Gespeicherte Team-Rolle {role_id} ({category_key}) ist ungültig: {problem}", flush=True)
+        role = None
     if role is None:
         await _reply(interaction, "❌ Das Team ist noch nicht eingerichtet. Bitte melde das dem Team.")
         return
@@ -267,17 +300,7 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
             )
             return
 
-        view_perms = dict(
-            view_channel=True, send_messages=True, read_message_history=True, attach_files=True
-        )
-        overwrites = {
-            guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            user: discord.PermissionOverwrite(**view_perms),
-            role: discord.PermissionOverwrite(**view_perms),
-            guild.me: discord.PermissionOverwrite(
-                **view_perms, manage_channels=True, embed_links=True
-            ),
-        }
+        overwrites = ticket_overwrites(guild, user, role)
         case_id = new_case_id()
         try:
             channel = await guild.create_text_channel(
@@ -322,6 +345,7 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
             content=f"{user.mention} {role.mention}",
             embed=ticket_embed(ticket, guild),
             view=TicketView(),
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=[role], users=[user]),
         )
     except (discord.Forbidden, discord.HTTPException) as exc:
         print(f"[tickets] Ticket-Nachricht fehlgeschlagen in {channel.id}: {exc}", flush=True)
@@ -346,16 +370,21 @@ def is_team(member, ticket: dict) -> bool:
     if member.guild_permissions.administrator:
         return True
     role_id = store.role_id(ticket["category"])
-    return role_id is not None and any(role.id == role_id for role in member.roles)
+    # @everyone hat die Guild-ID und steckt in jedem member.roles: nie als Team-Rolle werten.
+    return (
+        role_id is not None
+        and role_id != member.guild.id
+        and any(role.id == role_id for role in member.roles)
+    )
 
 
-async def _say(interaction: discord.Interaction, text: str) -> None:
+async def _say(interaction: discord.Interaction, text: str, **kwargs) -> None:
     """Ephemere Antwort, egal ob die Interaktion schon beantwortet wurde."""
     try:
         if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True)
+            await interaction.followup.send(text, ephemeral=True, **kwargs)
         else:
-            await interaction.response.send_message(text, ephemeral=True)
+            await interaction.response.send_message(text, ephemeral=True, **kwargs)
     except discord.HTTPException as exc:
         print(f"[tickets] Antwort fehlgeschlagen: {exc}", flush=True)
 
@@ -500,7 +529,7 @@ class TicketView(discord.ui.View):
         channel = interaction.channel
         perms = getattr(interaction.user, "guild_permissions", None)
         is_admin = perms is not None and perms.administrator
-        if channel is None or getattr(channel, "category_id", None) != cfg_category_id() or not is_admin:
+        if channel is None or not is_ticket_channel(channel) or not is_admin:
             await _say(interaction, MSG_GONE)
             return
         await _say(interaction, "Dieses Ticket ist nicht mehr im System. Der Kanal wird in 5 Sekunden gelöscht.")
@@ -588,11 +617,13 @@ class TicketView(discord.ui.View):
         _pending_requests.add(ticket["channel_id"])
         role_id = store.role_id(ticket["category"])
         role = interaction.guild.get_role(role_id) if role_id is not None else None
+        if role is not None and team_role_problem(role) is not None:
+            role = None  # nie @everyone oder eine verwaltete Rolle anpingen
         text = f"🔔 {interaction.user.mention} möchte das Ticket schließen."
         mentions = discord.AllowedMentions.none()
         if role is not None:
             text = f"{role.mention} {text}"
-            mentions = discord.AllowedMentions(roles=[role])
+            mentions = discord.AllowedMentions(everyone=False, users=False, roles=[role])
         try:
             await interaction.response.send_message(text, view=CloseRequestView(), allowed_mentions=mentions)
         except (discord.Forbidden, discord.HTTPException) as exc:
@@ -659,6 +690,8 @@ def status_embed(guild: discord.Guild, now: datetime | None = None) -> discord.E
 
     role_id = store.role_id("general")
     role = guild.get_role(role_id) if role_id is not None else None
+    if role is not None and team_role_problem(role) is not None:
+        role = None  # @everyone/verwaltete Rolle nicht anzeigen (und nicht alle Mitglieder als Team listen)
     embed.add_field(
         name="Support Rolle", value=role.mention if role else "noch nicht eingerichtet", inline=False
     )
@@ -687,7 +720,14 @@ def status_embed(guild: discord.Guild, now: datetime | None = None) -> discord.E
 
 
 async def update_status(client: discord.Client) -> None:
-    """Räumt verwaiste Tickets auf, aktualisiert die Status-Nachricht und den Warteraum-Namen."""
+    """Räumt verwaiste Tickets auf, aktualisiert die Status-Nachricht und den Warteraum-Namen.
+
+    Läufe sind serialisiert, damit Schleife und Konfigurations-Buttons nicht zwei Status-Nachrichten posten."""
+    async with _status_lock:
+        await _update_status_locked(client)
+
+
+async def _update_status_locked(client: discord.Client) -> None:
     guild = client.get_guild(GUILD_ID)
     if guild is None:
         return
@@ -830,7 +870,14 @@ def config_embed(guild: discord.Guild) -> discord.Embed:
         if role_id is None:
             value = "nicht gesetzt"
         else:
-            value = f"<@&{role_id}>" + ("" if guild.get_role(role_id) else " ⚠️ nicht gefunden")
+            role = guild.get_role(role_id)
+            if role is None:
+                suffix = " ⚠️ nicht gefunden"
+            elif team_role_problem(role) is not None:
+                suffix = " ⚠️ ungültig"
+            else:
+                suffix = ""
+            value = f"<@&{role_id}>{suffix}"
         role_lines.append(f"{label}: {value}")
     embed.add_field(name="Rollen", value="\n".join(role_lines), inline=False)
 
@@ -880,8 +927,9 @@ async def _confirm_edit(interaction: discord.Interaction, text: str) -> None:
 
 
 async def save_role(interaction: discord.Interaction, view: "_ConfigChildView", key: str, role) -> None:
-    if role.is_default():
-        await _say(interaction, "❌ @everyone kann keine Team-Rolle sein.")
+    problem = team_role_problem(role)
+    if problem is not None:
+        await _say(interaction, problem, allowed_mentions=NONE_MENTIONS)
         return
     try:
         store.set_roles(key, role.id)
@@ -921,9 +969,19 @@ class _ConfigChildView(discord.ui.View):
     def __init__(self, parent: "ConfigView"):
         super().__init__(timeout=CONFIG_TIMEOUT)
         self.parent = parent
+        self.origin: discord.Interaction | None = None  # Interaktion, die diese Nachricht erzeugt hat
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await self.parent.interaction_check(interaction)
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        if self.origin is not None:
+            try:
+                await self.origin.edit_original_response(view=self)
+            except discord.HTTPException:
+                pass
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
         print(f"[config] Fehler in {type(item).__name__}: {error!r}", flush=True)
@@ -1014,8 +1072,7 @@ class LimitsModal(_ConfigModal):
             await interaction.response.defer(ephemeral=True)
         except discord.HTTPException as exc:
             print(f"[config] Defer fehlgeschlagen: {exc}", flush=True)
-        if interaction.guild is not None:
-            await refresh_panel(interaction.guild)
+        await _update_status_quietly(interaction.client)  # aktualisiert Panel und Status
         summary = ", ".join(f"{CATEGORIES[key].label} {value}" for key, value in limits.items())
         await _say(interaction, f"✅ Limits gespeichert: {summary}")
         await _refresh_config(self.parent)
@@ -1039,7 +1096,9 @@ class HoursModal(_ConfigModal):
         try:
             hours = parse_hours(self.hours.value)
         except ValueError as exc:
-            await _say(interaction, f"❌ {exc}")
+            # Eingabe zum Zurückkopieren mitschicken (das Formular schließt sich beim Absenden).
+            submitted = self.hours.value[:400].replace("```", "``\u200b`")
+            await _say(interaction, f"❌ {exc}\n```\n{submitted}\n```", allowed_mentions=NONE_MENTIONS)
             return
         try:
             store.set_setting("hours", hours)
@@ -1087,6 +1146,8 @@ class ConfigView(discord.ui.View):
             await interaction.response.send_message(text, view=view, ephemeral=True)
         except discord.HTTPException as exc:
             print(f"[config] Ansicht konnte nicht geöffnet werden: {exc}", flush=True)
+            return
+        view.origin = interaction
 
     @discord.ui.button(label="Rollen", style=discord.ButtonStyle.primary, row=0)
     async def roles(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1193,6 +1254,13 @@ def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
     async def ticket_setup(
         interaction: discord.Interaction, support_rolle: discord.Role, leitung_rolle: discord.Role
     ):
+        for role in (support_rolle, leitung_rolle):
+            problem = team_role_problem(role)
+            if problem is not None:
+                await interaction.response.send_message(
+                    problem, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+                )
+                return
         try:
             store.set_roles_many({"general": support_rolle.id, "lead": leitung_rolle.id})
         except OSError as exc:

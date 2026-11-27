@@ -580,3 +580,15 @@ def test_limit_for_default_and_override(tmp_path):
     assert store.limit_for("lead") == 5
     store.clear_setting("limit_general")
     assert store.limit_for("general") == 5
+
+
+def test_non_pair_hours_raise_value_error(tmp_path):
+    store = TicketStore(tmp_path / "tickets.json")
+    base = dict(CUSTOM)
+    for bad in (5, (1,), (1, 2, 3), "ab", 1.5):
+        broken = {**base, 2: bad}
+        with pytest.raises(ValueError):
+            hours_to_json(broken)
+        with pytest.raises(ValueError):
+            store.set_setting("hours", broken)
+    assert store.get_setting("hours") is None
