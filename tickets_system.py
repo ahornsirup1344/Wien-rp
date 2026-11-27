@@ -1,6 +1,7 @@
 """Ticket-System: Panel mit Kategorie-Dropdown und Ticket-Kanäle pro Mitglied."""
 import asyncio
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -10,13 +11,18 @@ from discord.ext import tasks
 
 from tickets_core import (
     CATEGORIES,
+    DEFAULT_HOURS,
+    LIMIT_MAX,
+    LIMIT_MIN,
     VIENNA,
     TicketStore,
     channel_name_for,
     format_duration,
+    hours_to_text,
     is_support_time,
     load_percent,
     new_case_id,
+    parse_hours,
     support_hours_lines,
     waiting_room_name,
 )
@@ -30,6 +36,7 @@ TICKET_PANEL_CHANNEL_ID = int(os.environ.get("TICKET_PANEL_CHANNEL_ID", "1513926
 STATUS_CHANNEL_ID = int(os.environ.get("TICKET_STATUS_CHANNEL_ID", "1517600744277278822"))
 FEEDBACK_CHANNEL_ID = int(os.environ.get("TICKET_FEEDBACK_CHANNEL_ID", "1518989075070193934"))
 WAITING_ROOM_CHANNEL_ID = int(os.environ.get("TICKET_WAITING_ROOM_ID", "1513926562318123132"))
+# Das sind nur die Standardwerte: zur Laufzeit gelten die per /ticket-config gespeicherten (cfg_*-Funktionen).
 
 TICKET_PANEL_TITLE = "🎫 SUPPORT"
 STATUS_TITLE = "🎫 Support-Infos"
@@ -41,6 +48,38 @@ BANNER = Path(__file__).parent / "assets" / "support.png"
 # Achtung bei Altare: Dateien im Projektordner werden bei einem Deployment ersetzt.
 # Für dauerhafte Rollen und offene Tickets TICKETS_DATA_PATH auf einen persistenten Speicher zeigen lassen.
 store = TicketStore(Path(os.environ.get("TICKETS_DATA_PATH", Path(__file__).parent / "data" / "tickets.json")))
+
+
+
+# --- Laufzeit-Einstellungen: gespeicherter Wert, sonst Standard -----------------------
+def cfg_category_id() -> int:
+    return store.get_setting("category_id", TICKET_CATEGORY_ID)
+
+
+def cfg_panel_channel_id() -> int:
+    return store.get_setting("panel_channel_id", TICKET_PANEL_CHANNEL_ID)
+
+
+def cfg_status_channel_id() -> int:
+    return store.get_setting("status_channel_id", STATUS_CHANNEL_ID)
+
+
+def cfg_feedback_channel_id() -> int:
+    return store.get_setting("feedback_channel_id", FEEDBACK_CHANNEL_ID)
+
+
+def cfg_waiting_room_id() -> int:
+    return store.get_setting("waiting_room_id", WAITING_ROOM_CHANNEL_ID)
+
+
+def cfg_limit(category_key: str) -> int:
+    return store.limit_for(category_key)
+
+
+def cfg_hours():
+    """Gespeicherte Supportzeiten oder None (= Standardzeiten)."""
+    return store.get_setting("hours")
+
 
 # Prüfung, Kanalerstellung und Speichern müssen zusammen passieren, sonst entstehen
 # bei zwei schnellen Klicks zwei Tickets.
@@ -69,8 +108,9 @@ def panel_embed(ticket_store: TicketStore) -> discord.Embed:
     lines = []
     for category in CATEGORIES.values():
         used = len(ticket_store.open_tickets(category.key))
-        percent = load_percent(used, category.limit)
-        lines.append(f"{category.label}: Verfügbar {used}/{category.limit} ({percent}%)")
+        limit = cfg_limit(category.key)
+        percent = load_percent(used, limit)
+        lines.append(f"{category.label}: Verfügbar {used}/{limit} ({percent}%)")
     embed.add_field(name="Ticket Auslastung", value="\n".join(lines), inline=False)
     if BANNER.exists():
         embed.set_image(url=f"attachment://{BANNER.name}")
@@ -116,7 +156,7 @@ def _prune_stale(guild) -> None:
     keine Kanäle, Support-Kategorie fehlt), sonst würde ein Cache-Aussetzer alle Tickets löschen."""
     if guild.unavailable or not guild.channels:
         return
-    if not isinstance(guild.get_channel(TICKET_CATEGORY_ID), discord.CategoryChannel):
+    if not isinstance(guild.get_channel(cfg_category_id()), discord.CategoryChannel):
         return
     stale = [t["channel_id"] for t in store.open_tickets() if guild.get_channel(t["channel_id"]) is None]
     if not stale:
@@ -131,7 +171,7 @@ def _prune_stale(guild) -> None:
 async def refresh_panel(guild) -> None:
     """Aktualisiert die Auslastung im Ticket-Panel. Ein Fehler hier darf nie den Ablauf stören."""
     try:
-        channel = guild.get_channel(TICKET_PANEL_CHANNEL_ID)
+        channel = guild.get_channel(cfg_panel_channel_id())
         me = guild.me
         if channel is None or me is None:
             return
@@ -145,7 +185,7 @@ async def refresh_panel(guild) -> None:
                 await message.edit(embed=panel_embed(store))
                 return
     except discord.Forbidden:
-        print(f"[panel] Keine Berechtigung, das Panel in Kanal {TICKET_PANEL_CHANNEL_ID} zu aktualisieren.", flush=True)
+        print(f"[panel] Keine Berechtigung, das Panel in Kanal {cfg_panel_channel_id()} zu aktualisieren.", flush=True)
     except discord.HTTPException as exc:
         print(f"[panel] Panel konnte nicht aktualisiert werden: {exc}", flush=True)
     except Exception as exc:
@@ -200,9 +240,10 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
     if role is None:
         await _reply(interaction, "❌ Das Team ist noch nicht eingerichtet. Bitte melde das dem Team.")
         return
-    parent = guild.get_channel(TICKET_CATEGORY_ID)
+    category_id = cfg_category_id()
+    parent = guild.get_channel(category_id)
     if not isinstance(parent, discord.CategoryChannel):
-        print(f"[tickets] Support-Kategorie {TICKET_CATEGORY_ID} nicht gefunden.", flush=True)
+        print(f"[tickets] Support-Kategorie {category_id} nicht gefunden.", flush=True)
         await _reply(interaction, "❌ Die Support-Kategorie wurde nicht gefunden. Bitte melde das dem Team.")
         return
 
@@ -217,11 +258,12 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
         if own is not None:
             await _reply(interaction, f"Du hast bereits ein offenes Ticket: <#{own['channel_id']}>")
             return
-        if len(open_in_category) >= category.limit:
+        limit = cfg_limit(category_key)
+        if len(open_in_category) >= limit:
             await _reply(
                 interaction,
                 f"❌ Für diese Kategorie sind gerade keine Tickets verfügbar "
-                f"({len(open_in_category)}/{category.limit}).",
+                f"({len(open_in_category)}/{limit}).",
             )
             return
 
@@ -360,9 +402,10 @@ def feedback_embed(ticket: dict, rating: int) -> discord.Embed:
 async def finish_ticket(channel, ticket: dict, rating: int | None) -> None:
     """Bewertung posten (falls vorhanden), Eintrag entfernen, Kanal nach kurzer Pause löschen."""
     if rating is not None:
-        feedback = channel.guild.get_channel(FEEDBACK_CHANNEL_ID)
+        feedback_id = cfg_feedback_channel_id()
+        feedback = channel.guild.get_channel(feedback_id)
         if feedback is None:
-            print(f"[tickets] Feedback-Kanal {FEEDBACK_CHANNEL_ID} nicht gefunden.", flush=True)
+            print(f"[tickets] Feedback-Kanal {feedback_id} nicht gefunden.", flush=True)
         else:
             try:
                 await feedback.send(embed=feedback_embed(ticket, rating))
@@ -457,7 +500,7 @@ class TicketView(discord.ui.View):
         channel = interaction.channel
         perms = getattr(interaction.user, "guild_permissions", None)
         is_admin = perms is not None and perms.administrator
-        if channel is None or getattr(channel, "category_id", None) != TICKET_CATEGORY_ID or not is_admin:
+        if channel is None or getattr(channel, "category_id", None) != cfg_category_id() or not is_admin:
             await _say(interaction, MSG_GONE)
             return
         await _say(interaction, "Dieses Ticket ist nicht mehr im System. Der Kanal wird in 5 Sekunden gelöscht.")
@@ -622,7 +665,7 @@ def status_embed(guild: discord.Guild, now: datetime | None = None) -> discord.E
 
     lines = []
     for category in CATEGORIES.values():
-        percent = load_percent(len(store.open_tickets(category.key)), category.limit)
+        percent = load_percent(len(store.open_tickets(category.key)), cfg_limit(category.key))
         lines.append(f"• {category.label} {percent} %")
     embed.add_field(name="Support Auslastung", value="\n".join(lines), inline=False)
 
@@ -635,9 +678,10 @@ def status_embed(guild: discord.Guild, now: datetime | None = None) -> discord.E
         team = "—"
     embed.add_field(name="Team", value=team, inline=False)
 
-    dot = "🟢" if is_support_time(now) else "🔴"
-    embed.add_field(name="Voice-Support", value=f"<#{WAITING_ROOM_CHANNEL_ID}> {dot}", inline=False)
-    embed.add_field(name="Support-Zeiten", value="\n".join(support_hours_lines()), inline=False)
+    hours = cfg_hours()
+    dot = "🟢" if is_support_time(now, hours) else "🔴"
+    embed.add_field(name="Voice-Support", value=f"<#{cfg_waiting_room_id()}> {dot}", inline=False)
+    embed.add_field(name="Support-Zeiten", value="\n".join(support_hours_lines(hours)), inline=False)
     embed.set_footer(text=f"Wien RP Bot • Zuletzt aktualisiert: {now:%d.%m.%Y %H:%M:%S}")
     return embed
 
@@ -651,9 +695,10 @@ async def update_status(client: discord.Client) -> None:
     _prune_stale(guild)  # Einträge ohne existierenden Kanal (von Hand gelöscht)
     await refresh_panel(guild)
 
-    channel = guild.get_channel(STATUS_CHANNEL_ID)
+    status_id = cfg_status_channel_id()
+    channel = guild.get_channel(status_id)
     if channel is None:
-        print(f"[status] Kanal {STATUS_CHANNEL_ID} nicht gefunden.", flush=True)
+        print(f"[status] Kanal {status_id} nicht gefunden.", flush=True)
     else:
         try:
             embed = status_embed(guild)
@@ -671,15 +716,16 @@ async def update_status(client: discord.Client) -> None:
             else:
                 await channel.send(embed=embed)
         except discord.Forbidden:
-            print(f"[status] Keine Berechtigung in Kanal {STATUS_CHANNEL_ID}.", flush=True)
+            print(f"[status] Keine Berechtigung in Kanal {status_id}.", flush=True)
         except discord.HTTPException as exc:
             print(f"[status] Status-Nachricht fehlgeschlagen: {exc}", flush=True)
 
-    room = guild.get_channel(WAITING_ROOM_CHANNEL_ID)
+    room_id = cfg_waiting_room_id()
+    room = guild.get_channel(room_id)
     if room is None:
-        print(f"[status] Warteraum {WAITING_ROOM_CHANNEL_ID} nicht gefunden.", flush=True)
+        print(f"[status] Warteraum {room_id} nicht gefunden.", flush=True)
         return
-    wanted = waiting_room_name(is_support_time(datetime.now(VIENNA)))
+    wanted = waiting_room_name(is_support_time(datetime.now(VIENNA), cfg_hours()))
     if room.name != wanted:  # Discord erlaubt nur 2 Umbenennungen pro 10 Minuten
         try:
             await room.edit(name=wanted, reason="Supportzeiten")
@@ -708,9 +754,10 @@ async def _status_loop_error(exc: BaseException):
 
 # --- Panel posten und Anbindung --------------------------------------------------------
 async def _ensure_ticket_panel(client: discord.Client) -> None:
-    channel = client.get_channel(TICKET_PANEL_CHANNEL_ID)
+    panel_id = cfg_panel_channel_id()
+    channel = client.get_channel(panel_id)
     if channel is None:
-        print(f"[panel] Kanal {TICKET_PANEL_CHANNEL_ID} nicht gefunden.", flush=True)
+        print(f"[panel] Kanal {panel_id} nicht gefunden.", flush=True)
         return
     try:
         async for message in channel.history(limit=50):
@@ -723,7 +770,7 @@ async def _ensure_ticket_panel(client: discord.Client) -> None:
         await channel.send(**panel_kwargs())
         print(f"[panel] '{TICKET_PANEL_TITLE}' in #{channel.name} gepostet.", flush=True)
     except discord.Forbidden:
-        print(f"[panel] Keine Berechtigung in Kanal {TICKET_PANEL_CHANNEL_ID}.", flush=True)
+        print(f"[panel] Keine Berechtigung in Kanal {panel_id}.", flush=True)
     except discord.HTTPException as exc:
         print(f"[panel] Panel konnte nicht gepostet werden: {exc}", flush=True)
 
@@ -735,6 +782,388 @@ async def ensure_all_panels(client: discord.Client) -> None:
     await _ensure_ticket_panel(client)
     if not _status_loop.is_running():  # nicht doppelt starten (Reconnect)
         _status_loop.start()
+
+
+# --- Admin-Konfiguration (/ticket-config) ------------------------------------------------
+CONFIG_TITLE = "⚙️ Ticket-Konfiguration"
+CONFIG_TIMEOUT = 600  # Sekunden, danach sind die Buttons deaktiviert
+MSG_NOT_ADMIN = "❌ Nur Administratoren und der Server-Owner dürfen das."
+MSG_NOT_SAVED = "❌ Konnte nicht gespeichert werden."
+_ROLE_LABELS = {"general": "Support-Rolle", "lead": "Leitungs-Rolle"}
+_CHANNEL_LABELS = {
+    "category_id": "Ticket-Kategorie",
+    "panel_channel_id": "Panel-Kanal",
+    "status_channel_id": "Status-Kanal",
+    "feedback_channel_id": "Feedback-Kanal",
+    "waiting_room_id": "Warteraum",
+}
+_CHANNEL_GETTERS = {
+    "category_id": cfg_category_id,
+    "panel_channel_id": cfg_panel_channel_id,
+    "status_channel_id": cfg_status_channel_id,
+    "feedback_channel_id": cfg_feedback_channel_id,
+    "waiting_room_id": cfg_waiting_room_id,
+}
+_CHANNEL_HINTS = {
+    "panel_channel_id": "Mit „Panel neu posten“ wird das Panel dort gepostet.",
+    "status_channel_id": "Mit „Status aktualisieren“ wird die Nachricht dort gepostet.",
+    "waiting_room_id": "Mit „Status aktualisieren“ wird der Name dort gesetzt.",
+}
+NONE_MENTIONS = discord.AllowedMentions.none()
+
+
+def is_config_admin(interaction: discord.Interaction) -> bool:
+    """Administrator oder Server-Owner (die Command-Rechte allein reichen nicht, Server können sie überschreiben)."""
+    user, guild = interaction.user, interaction.guild
+    perms = getattr(user, "guild_permissions", None)
+    if perms is not None and perms.administrator:
+        return True
+    return guild is not None and user.id == guild.owner_id
+
+
+def config_embed(guild: discord.Guild) -> discord.Embed:
+    embed = discord.Embed(title=CONFIG_TITLE, color=PURPLE)
+
+    role_lines = []
+    for key, label in _ROLE_LABELS.items():
+        role_id = store.role_id(key)
+        if role_id is None:
+            value = "nicht gesetzt"
+        else:
+            value = f"<@&{role_id}>" + ("" if guild.get_role(role_id) else " ⚠️ nicht gefunden")
+        role_lines.append(f"{label}: {value}")
+    embed.add_field(name="Rollen", value="\n".join(role_lines), inline=False)
+
+    channel_lines = []
+    for key, label in _CHANNEL_LABELS.items():
+        channel_id = _CHANNEL_GETTERS[key]()
+        missing = "" if guild.get_channel(channel_id) else " ⚠️ nicht gefunden"
+        channel_lines.append(f"{label}: <#{channel_id}>{missing}")
+    embed.add_field(name="Kanäle", value="\n".join(channel_lines), inline=False)
+
+    limit_lines = [f"{category.label}: {cfg_limit(category.key)}" for category in CATEGORIES.values()]
+    embed.add_field(name="Limits", value="\n".join(limit_lines), inline=False)
+    embed.add_field(name="Support-Zeiten", value="\n".join(support_hours_lines(cfg_hours())), inline=False)
+    embed.set_footer(text="Wien RP • Support")
+    return embed
+
+
+async def _refresh_config(config_view: "ConfigView") -> None:
+    """Zeigt den neuen Stand in der Konfigurations-Nachricht. Best effort."""
+    origin = config_view.origin
+    if origin is None or origin.guild is None:
+        return
+    try:
+        await origin.edit_original_response(embed=config_embed(origin.guild))
+    except discord.HTTPException as exc:
+        print(f"[config] Konfigurations-Nachricht konnte nicht aktualisiert werden: {exc}", flush=True)
+
+
+async def _update_status_quietly(client: discord.Client) -> None:
+    try:
+        await update_status(client)
+    except Exception as exc:
+        print(f"[status] Aktualisierung nach Konfiguration fehlgeschlagen: {exc!r}", flush=True)
+
+
+async def _save_failed(interaction: discord.Interaction, what: str, exc: OSError) -> None:
+    print(f"[config] {what} konnte nicht gespeichert werden: {exc}", flush=True)
+    await _say(interaction, MSG_NOT_SAVED)
+
+
+async def _confirm_edit(interaction: discord.Interaction, text: str) -> None:
+    """Bestätigung durch Bearbeiten der Select-Nachricht (Erwähnungen pingen nicht)."""
+    try:
+        await interaction.response.edit_message(content=text, allowed_mentions=NONE_MENTIONS)
+    except discord.HTTPException as exc:
+        print(f"[config] Bestätigung fehlgeschlagen: {exc}", flush=True)
+
+
+async def save_role(interaction: discord.Interaction, view: "_ConfigChildView", key: str, role) -> None:
+    if role.is_default():
+        await _say(interaction, "❌ @everyone kann keine Team-Rolle sein.")
+        return
+    try:
+        store.set_roles(key, role.id)
+    except OSError as exc:
+        await _save_failed(interaction, "Team-Rolle", exc)
+        return
+    await _confirm_edit(interaction, f"✅ {_ROLE_LABELS[key]} gespeichert: {role.mention}")
+    await _update_status_quietly(interaction.client)
+    await _refresh_config(view.parent)
+
+
+async def save_channel(interaction: discord.Interaction, view: "_ConfigChildView", key: str, channel) -> None:
+    try:
+        store.set_setting(key, channel.id)
+    except OSError as exc:
+        await _save_failed(interaction, "Kanal-Einstellung", exc)
+        return
+    text = f"✅ {_CHANNEL_LABELS[key]} gespeichert: <#{channel.id}>"
+    if key in _CHANNEL_HINTS:
+        text += f"\n{_CHANNEL_HINTS[key]}"
+    await _confirm_edit(interaction, text)
+    await _refresh_config(view.parent)
+
+
+def parse_limit(text: str) -> int | None:
+    """Ganze Zahl von 1 bis 50 oder None."""
+    text = text.strip()
+    if not re.fullmatch(r"[0-9]{1,2}", text):
+        return None
+    value = int(text)
+    return value if LIMIT_MIN <= value <= LIMIT_MAX else None
+
+
+class _ConfigChildView(discord.ui.View):
+    """Ephemere Unter-Ansicht der Konfiguration; nur der aufrufende Admin darf sie benutzen."""
+
+    def __init__(self, parent: "ConfigView"):
+        super().__init__(timeout=CONFIG_TIMEOUT)
+        self.parent = parent
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self.parent.interaction_check(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        print(f"[config] Fehler in {type(item).__name__}: {error!r}", flush=True)
+        await _say(interaction, "❌ Das hat nicht geklappt.")
+
+
+class _RoleSetting(discord.ui.RoleSelect):
+    def __init__(self, key: str, placeholder: str):
+        super().__init__(placeholder=placeholder, min_values=1, max_values=1)
+        self.key = key
+
+    async def callback(self, interaction: discord.Interaction):
+        await save_role(interaction, self.view, self.key, self.values[0])
+
+
+class RolesView(_ConfigChildView):
+    def __init__(self, parent: "ConfigView"):
+        super().__init__(parent)
+        self.add_item(_RoleSetting("general", "Support-Rolle wählen …"))
+        self.add_item(_RoleSetting("lead", "Leitungs-Rolle wählen …"))
+
+
+class _ChannelSetting(discord.ui.ChannelSelect):
+    def __init__(self, key: str, channel_type: discord.ChannelType, row: int):
+        super().__init__(
+            placeholder=f"{_CHANNEL_LABELS[key]} wählen …",
+            channel_types=[channel_type],
+            min_values=1,
+            max_values=1,
+            row=row,
+        )
+        self.key = key
+
+    async def callback(self, interaction: discord.Interaction):
+        await save_channel(interaction, self.view, self.key, self.values[0])
+
+
+class ChannelsView(_ConfigChildView):
+    def __init__(self, parent: "ConfigView"):
+        super().__init__(parent)
+        kinds = (
+            ("category_id", discord.ChannelType.category),
+            ("panel_channel_id", discord.ChannelType.text),
+            ("status_channel_id", discord.ChannelType.text),
+            ("feedback_channel_id", discord.ChannelType.text),
+            ("waiting_room_id", discord.ChannelType.voice),
+        )
+        for row, (key, kind) in enumerate(kinds):
+            self.add_item(_ChannelSetting(key, kind, row))
+
+
+class _ConfigModal(discord.ui.Modal):
+    def __init__(self, parent: "ConfigView", title: str):
+        super().__init__(title=title, timeout=CONFIG_TIMEOUT)
+        self.parent = parent
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        print(f"[config] Fehler im Formular {type(self).__name__}: {error!r}", flush=True)
+        await _say(interaction, "❌ Das hat nicht geklappt.")
+
+
+class LimitsModal(_ConfigModal):
+    def __init__(self, parent: "ConfigView"):
+        super().__init__(parent, "Ticket-Limits")
+        self.inputs: dict[str, discord.ui.TextInput] = {}
+        for category in CATEGORIES.values():
+            field = discord.ui.TextInput(
+                label=f"{category.label} ({LIMIT_MIN}–{LIMIT_MAX})",
+                default=str(cfg_limit(category.key)),
+                min_length=1,
+                max_length=2,
+                required=True,
+            )
+            self.inputs[category.key] = field
+            self.add_item(field)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        limits = {key: parse_limit(field.value) for key, field in self.inputs.items()}
+        if any(value is None for value in limits.values()):
+            await _say(interaction, f"❌ Limits müssen ganze Zahlen von {LIMIT_MIN} bis {LIMIT_MAX} sein.")
+            return
+        try:
+            store.set_settings({f"limit_{key}": value for key, value in limits.items()})
+        except OSError as exc:
+            await _save_failed(interaction, "Limits", exc)
+            return
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.HTTPException as exc:
+            print(f"[config] Defer fehlgeschlagen: {exc}", flush=True)
+        if interaction.guild is not None:
+            await refresh_panel(interaction.guild)
+        summary = ", ".join(f"{CATEGORIES[key].label} {value}" for key, value in limits.items())
+        await _say(interaction, f"✅ Limits gespeichert: {summary}")
+        await _refresh_config(self.parent)
+
+
+class HoursModal(_ConfigModal):
+    def __init__(self, parent: "ConfigView"):
+        super().__init__(parent, "Support-Zeiten")
+        self.hours = discord.ui.TextInput(
+            label="Montag bis Sonntag, eine Zeile pro Tag",
+            style=discord.TextStyle.paragraph,
+            default=hours_to_text(cfg_hours() or DEFAULT_HOURS),
+            placeholder="Montag: 16:00-20:00 (00:00 als Ende = Mitternacht, - = geschlossen)",
+            min_length=1,
+            max_length=400,
+            required=True,
+        )
+        self.add_item(self.hours)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            hours = parse_hours(self.hours.value)
+        except ValueError as exc:
+            await _say(interaction, f"❌ {exc}")
+            return
+        try:
+            store.set_setting("hours", hours)
+        except OSError as exc:
+            await _save_failed(interaction, "Support-Zeiten", exc)
+            return
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.HTTPException as exc:
+            print(f"[config] Defer fehlgeschlagen: {exc}", flush=True)
+        await _update_status_quietly(interaction.client)
+        await _say(interaction, "✅ Support-Zeiten gespeichert:\n" + "\n".join(support_hours_lines(hours)))
+        await _refresh_config(self.parent)
+
+
+class ConfigView(discord.ui.View):
+    """Hauptansicht von /ticket-config. Nicht persistent; nur der aufrufende Admin darf sie bedienen."""
+
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=CONFIG_TIMEOUT)
+        self.owner_id = owner_id
+        self.origin: discord.Interaction | None = None  # die /ticket-config-Interaktion, zum Aktualisieren
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id or not is_config_admin(interaction):
+            await _say(interaction, MSG_NOT_ADMIN)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        if self.origin is not None:
+            try:
+                await self.origin.edit_original_response(view=self)
+            except discord.HTTPException:
+                pass
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        print(f"[config] Fehler in {type(item).__name__}: {error!r}", flush=True)
+        await _say(interaction, "❌ Das hat nicht geklappt.")
+
+    async def _open(self, interaction: discord.Interaction, text: str, view: discord.ui.View) -> None:
+        try:
+            await interaction.response.send_message(text, view=view, ephemeral=True)
+        except discord.HTTPException as exc:
+            print(f"[config] Ansicht konnte nicht geöffnet werden: {exc}", flush=True)
+
+    @discord.ui.button(label="Rollen", style=discord.ButtonStyle.primary, row=0)
+    async def roles(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, "Wähle die Team-Rollen. Jede Auswahl wird sofort gespeichert.", RolesView(self))
+
+    @discord.ui.button(label="Kanäle", style=discord.ButtonStyle.primary, row=0)
+    async def channels(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, "Wähle die Kanäle. Jede Auswahl wird sofort gespeichert.", ChannelsView(self))
+
+    @discord.ui.button(label="Limits", style=discord.ButtonStyle.primary, row=0)
+    async def limits(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.send_modal(LimitsModal(self))
+        except discord.HTTPException as exc:
+            print(f"[config] Formular konnte nicht geöffnet werden: {exc}", flush=True)
+
+    @discord.ui.button(label="Support-Zeiten", style=discord.ButtonStyle.primary, row=0)
+    async def hours(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.send_modal(HoursModal(self))
+        except discord.HTTPException as exc:
+            print(f"[config] Formular konnte nicht geöffnet werden: {exc}", flush=True)
+
+    @discord.ui.button(label="Panel neu posten", style=discord.ButtonStyle.secondary, row=1)
+    async def repost_panel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.HTTPException as exc:
+            print(f"[config] Defer fehlgeschlagen: {exc}", flush=True)
+            return
+        channel = interaction.guild.get_channel(cfg_panel_channel_id()) if interaction.guild else None
+        if not isinstance(channel, discord.TextChannel):
+            await _say(interaction, "❌ Der Panel-Kanal wurde nicht gefunden. Wähle ihn unter „Kanäle“ aus.")
+            return
+        try:
+            await channel.send(**panel_kwargs())
+        except discord.Forbidden:
+            print(f"[config] Keine Berechtigung, das Panel in Kanal {channel.id} zu posten.", flush=True)
+            await _say(interaction, f"❌ Ich darf in {channel.mention} keine Nachrichten senden.")
+            return
+        except discord.HTTPException as exc:
+            print(f"[config] Panel konnte nicht gepostet werden: {exc}", flush=True)
+            await _say(interaction, "❌ Das Panel konnte nicht gepostet werden.")
+            return
+        await _say(
+            interaction,
+            f"✅ Panel gepostet in {channel.mention}. Alte Panels bleiben bestehen und lassen sich von Hand löschen.",
+        )
+
+    @discord.ui.button(label="Status aktualisieren", style=discord.ButtonStyle.secondary, row=1)
+    async def refresh_status(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.HTTPException as exc:
+            print(f"[config] Defer fehlgeschlagen: {exc}", flush=True)
+            return
+        try:
+            await update_status(interaction.client)
+        except Exception as exc:
+            print(f"[status] Aktualisierung über /ticket-config fehlgeschlagen: {exc!r}", flush=True)
+            await _say(interaction, "❌ Der Status konnte nicht aktualisiert werden.")
+            return
+        await _say(interaction, "✅ Status aktualisiert.")
+
+
+async def open_config(interaction: discord.Interaction) -> None:
+    """Handler von /ticket-config: Berechtigung prüfen, dann Stand und Buttons anzeigen."""
+    if interaction.guild is None or not is_config_admin(interaction):
+        await interaction.response.send_message(MSG_NOT_ADMIN, ephemeral=True)
+        return
+    view = ConfigView(interaction.user.id)
+    try:
+        await interaction.response.send_message(embed=config_embed(interaction.guild), view=view, ephemeral=True)
+    except discord.HTTPException as exc:
+        print(f"[config] Konfiguration konnte nicht angezeigt werden: {exc}", flush=True)
+        return
+    view.origin = interaction
 
 
 def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
@@ -780,6 +1209,15 @@ def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
             await update_status(interaction.client)  # Support-Infos sofort aktualisieren
         except Exception as exc:
             print(f"[status] Aktualisierung nach /ticket-setup fehlgeschlagen: {exc!r}", flush=True)
+
+    @tree.command(
+        name="ticket-config",
+        description="Konfiguriert das Ticket-System: Rollen, Kanäle, Limits und Support-Zeiten.",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def ticket_config(interaction: discord.Interaction):
+        await open_config(interaction)
 
     client.add_view(TicketPanelView())
     client.add_view(TicketView())

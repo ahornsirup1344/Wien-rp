@@ -44,35 +44,151 @@ def new_case_id() -> str:
 
 # --- Supportzeiten (Europe/Vienna) -------------------------------------------
 _DAYS = ("Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag")
-# Wochentag (Mo=0) -> (Beginn, Ende) in Stunden; 24 steht für Mitternacht.
-_HOURS = {
-    0: (16, 20),
-    1: (16, 20),
-    2: (16, 20),
-    3: (16, 20),
-    4: (16, 24),
-    5: (8, 24),
-    6: (8, 20),
+# Wochentag (Mo=0) -> (Beginn, Ende) in Minuten seit Mitternacht; 1440 steht für Mitternacht am Ende.
+# None bedeutet: an dem Tag gibt es keinen Support.
+Hours = dict[int, tuple[int, int] | None]
+DEFAULT_HOURS: Hours = {
+    0: (16 * 60, 20 * 60),
+    1: (16 * 60, 20 * 60),
+    2: (16 * 60, 20 * 60),
+    3: (16 * 60, 20 * 60),
+    4: (16 * 60, 24 * 60),
+    5: (8 * 60, 24 * 60),
+    6: (8 * 60, 20 * 60),
 }
+_DAY_ALIASES = {
+    "mo": 0, "montag": 0,
+    "di": 1, "dienstag": 1,
+    "mi": 2, "mittwoch": 2,
+    "do": 3, "donnerstag": 3,
+    "fr": 4, "freitag": 4,
+    "sa": 5, "samstag": 5,
+    "so": 6, "sonntag": 6,
+}
+_CLOSED_WORDS = {"-", "–", "geschlossen", "zu"}
+_RANGE_RE = re.compile(r"(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})")
 
 
-def is_support_time(now: datetime) -> bool:
-    """Halboffenes Fenster [Beginn, Ende). Naive Zeiten gelten als Wiener Ortszeit."""
+def _clock(minutes: int) -> str:
+    minutes %= 1440  # 1440 (Mitternacht am Ende) wird als 00:00 angezeigt
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def is_support_time(now: datetime, hours: Hours | None = None) -> bool:
+    """Halboffenes Fenster [Beginn, Ende). Naive Zeiten gelten als Wiener Ortszeit.
+
+    `hours` ersetzt die Standardzeiten (Wochentag -> (Beginn, Ende) in Minuten | None)."""
     if now.tzinfo is None:
         now = now.replace(tzinfo=VIENNA)
     else:
         now = now.astimezone(VIENNA)
-    start, end = _HOURS[now.weekday()]
-    minutes = now.hour * 60 + now.minute
-    return start * 60 <= minutes < end * 60
+    window = (DEFAULT_HOURS if hours is None else hours).get(now.weekday())
+    if window is None:
+        return False
+    start, end = window
+    return start <= now.hour * 60 + now.minute < end
 
 
-def support_hours_lines() -> list[str]:
+def support_hours_lines(hours: Hours | None = None) -> list[str]:
+    table = DEFAULT_HOURS if hours is None else hours
     lines = []
     for index, name in enumerate(_DAYS):
-        start, end = _HOURS[index]
-        lines.append(f"{name}: {start:02d}:00–{end % 24:02d}:00 Uhr")
+        window = table.get(index)
+        if window is None:
+            lines.append(f"{name}: geschlossen")
+        else:
+            lines.append(f"{name}: {_clock(window[0])}–{_clock(window[1])} Uhr")
     return lines
+
+
+def hours_to_text(hours: Hours) -> str:
+    """Sieben Zeilen 'Montag: 16:00-20:00' (Gegenstück zu parse_hours, z. B. zum Vorbefüllen)."""
+    lines = []
+    for index, name in enumerate(_DAYS):
+        window = hours.get(index)
+        lines.append(f"{name}: geschlossen" if window is None else f"{name}: {_clock(window[0])}-{_clock(window[1])}")
+    return "\n".join(lines)
+
+
+def _parse_time(hour: str, minute: str, *, is_end: bool) -> int | None:
+    h, m = int(hour), int(minute)
+    if m > 59 or h > 24 or (h == 24 and (m != 0 or not is_end)):
+        return None
+    return h * 60 + m
+
+
+def parse_hours(text: str) -> Hours:
+    """Liest sieben Zeilen wie 'Montag: 16:00-20:00' ein. Wirft ValueError mit deutscher Meldung.
+
+    Leerzeilen werden ignoriert; 'Zeile N' zählt aber die Zeilen des Eingabetexts. 00:00 (oder 24:00)
+    als Ende bedeutet Mitternacht; '-', 'geschlossen' oder 'zu' bedeutet: kein Support an dem Tag."""
+    result: Hours = {}
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        day_text, colon, rest = line.partition(":")
+        if not colon:
+            raise ValueError(f"Zeile {number}: Ungültiges Format. Erwartet z. B. „Montag: 16:00-20:00“.")
+        day = _DAY_ALIASES.get(day_text.strip().lower())
+        if day is None and re.search(r"\d", day_text):  # z. B. "Montag 16:00-20:00" (Doppelpunkt vergessen)
+            raise ValueError(f"Zeile {number}: Ungültiges Format. Erwartet z. B. „Montag: 16:00-20:00“.")
+        if day is None:
+            raise ValueError(f"Zeile {number}: Unbekannter Tag „{day_text.strip()}“.")
+        if day in result:
+            raise ValueError(f"Zeile {number}: Tag doppelt: {_DAYS[day]}.")
+        rest = re.sub(r"\s*uhr\b", "", rest.strip(), flags=re.IGNORECASE).strip()
+        if rest.lower() in _CLOSED_WORDS:
+            result[day] = None
+            continue
+        match = _RANGE_RE.fullmatch(rest)
+        start = _parse_time(match[1], match[2], is_end=False) if match else None
+        end = _parse_time(match[3], match[4], is_end=True) if match else None
+        if start is None or end is None:
+            raise ValueError(
+                f"Zeile {number}: Ungültige Uhrzeit „{rest}“. Erwartet z. B. 16:00-20:00 "
+                f"(Uhrzeiten von 00:00 bis 24:00) oder „geschlossen“."
+            )
+        if end == 0:
+            end = 1440  # 00:00 als Ende = Mitternacht
+        if end <= start:
+            raise ValueError(f"Zeile {number}: Ende muss nach dem Start liegen (00:00 als Ende = Mitternacht).")
+        result[day] = (start, end)
+    missing = [name for index, name in enumerate(_DAYS) if index not in result]
+    if missing:
+        raise ValueError(f"Es fehlen Tage: {', '.join(missing)}.")
+    return result
+
+
+def hours_to_json(hours: Hours) -> dict[str, list[int] | None]:
+    """JSON-tauglich: Wochentag als String-Schlüssel, Zeitfenster als Liste [Beginn, Ende]."""
+    return {str(day): (None if window is None else [window[0], window[1]]) for day, window in hours.items()}
+
+
+def hours_from_json(raw) -> Hours | None:
+    """Gegenstück zu hours_to_json. Gibt None zurück, wenn die Daten nicht lückenlos und gültig sind."""
+    if not isinstance(raw, dict):
+        return None
+    result: Hours = {}
+    for key, value in raw.items():
+        try:
+            day = int(key)
+        except (TypeError, ValueError):
+            return None
+        if day not in range(7) or day in result:
+            return None
+        if value is None:
+            result[day] = None
+            continue
+        if (
+            not isinstance(value, (list, tuple))
+            or len(value) != 2
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in value)
+            or not 0 <= value[0] < value[1] <= 1440
+        ):
+            return None
+        result[day] = (value[0], value[1])
+    return result if len(result) == 7 else None
 
 
 def waiting_room_name(is_open: bool) -> str:
@@ -94,20 +210,53 @@ def channel_name_for(username: str, user_id: int) -> str:
 
 
 # --- Speicher ----------------------------------------------------------------
+# Erlaubte Einstellungen im Store (Schlüssel "settings" in der JSON-Datei).
+_CHANNEL_SETTINGS = ("category_id", "panel_channel_id", "status_channel_id", "feedback_channel_id", "waiting_room_id")
+_LIMIT_SETTINGS = tuple(f"limit_{key}" for key in CATEGORIES)
+LIMIT_MIN, LIMIT_MAX = 1, 50
+
+
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _normalize_setting(key: str, value):
+    """Prüft einen Einstellungswert und gibt die interne Form zurück. Wirft ValueError, wenn ungültig."""
+    if key in _CHANNEL_SETTINGS:
+        if not _is_int(value):
+            raise ValueError(f"{key}: ganze Zahl erwartet")
+        return value
+    if key in _LIMIT_SETTINGS:
+        if not _is_int(value) or not LIMIT_MIN <= value <= LIMIT_MAX:
+            raise ValueError(f"{key}: Zahl von {LIMIT_MIN} bis {LIMIT_MAX} erwartet")
+        return value
+    if key == "hours":
+        # Eingabe kann die interne Form (int-Schlüssel) oder die JSON-Form sein.
+        hours = hours_from_json(hours_to_json(value)) if isinstance(value, dict) else None
+        if hours is None:
+            raise ValueError("hours: sieben gültige Tage erwartet")
+        return hours
+    raise ValueError(f"Unbekannte Einstellung: {key}")
+
+
 class TicketStore:
-    """Offene Tickets und Support-Rollen in einer JSON-Datei (atomar geschrieben)."""
+    """Offene Tickets, Support-Rollen und Einstellungen in einer JSON-Datei (atomar geschrieben)."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
         self._tickets: list[dict] = []
         self._roles: dict[str, int] = {}
+        self._settings: dict = {}
 
     def load(self) -> None:
-        self._tickets, self._roles = [], {}
+        self._tickets, self._roles, self._settings = [], {}, {}
         try:
             text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return  # noch keine Datei: leer starten
+        except UnicodeDecodeError:
+            self._set_aside_corrupt()  # kein gültiges UTF-8: wie jede andere kaputte Datei behandeln
+            return
         except OSError as exc:
             print(f"[tickets] {self.path} konnte nicht gelesen werden: {exc}", flush=True)
             return
@@ -120,10 +269,17 @@ class TicketStore:
             return
         tickets = data.get("tickets")
         roles = data.get("roles")
+        settings = data.get("settings")
         if isinstance(tickets, list):
             self._tickets = [t for t in tickets if self._valid_ticket(t)]
         if isinstance(roles, dict):
             self._roles = {str(k): v for k, v in roles.items() if isinstance(v, int)}
+        if isinstance(settings, dict):
+            for key, value in settings.items():
+                try:
+                    self._settings[key] = _normalize_setting(key, hours_from_json(value) if key == "hours" else value)
+                except ValueError:
+                    pass  # ungültige oder unbekannte Einstellung verwerfen
 
     @staticmethod
     def _valid_ticket(ticket) -> bool:
@@ -151,7 +307,9 @@ class TicketStore:
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
-            {"tickets": self._tickets, "roles": self._roles}, ensure_ascii=False, indent=2
+            {"tickets": self._tickets, "roles": self._roles, "settings": self._settings_json()},
+            ensure_ascii=False,
+            indent=2,
         )
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name, suffix=".tmp")
         try:
@@ -202,6 +360,42 @@ class TicketStore:
 
     def role_id(self, category: str) -> int | None:
         return self._roles.get(category)
+
+    # --- Einstellungen (Kanäle, Limits, Supportzeiten) ---
+    def _settings_json(self) -> dict:
+        data = dict(self._settings)
+        if "hours" in data:
+            data["hours"] = hours_to_json(data["hours"])
+        return data
+
+    def get_setting(self, key: str, default=None):
+        return self._settings.get(key, default)
+
+    def set_setting(self, key: str, value) -> None:
+        self.set_settings({key: value})
+
+    def set_settings(self, mapping: dict) -> None:
+        """Setzt mehrere Einstellungen mit nur einem Schreibvorgang (alles oder nichts)."""
+        normalized = {key: _normalize_setting(key, value) for key, value in mapping.items()}
+        self._commit_settings(lambda settings: settings.update(normalized))
+
+    def clear_setting(self, key: str) -> None:
+        if key in self._settings:
+            self._commit_settings(lambda settings: settings.pop(key, None))
+
+    def _commit_settings(self, change) -> None:
+        """Ändert die Einstellungen und speichert. Schlägt das Speichern fehl, bleibt der alte Stand."""
+        backup = dict(self._settings)
+        change(self._settings)
+        try:
+            self.save()
+        except BaseException:
+            self._settings = backup
+            raise
+
+    def limit_for(self, category_key: str) -> int:
+        """Gespeichertes Limit der Kategorie, sonst der Standard aus CATEGORIES."""
+        return self._settings.get(f"limit_{category_key}", CATEGORIES[category_key].limit)
 
 
 # --- Auslastung --------------------------------------------------------------

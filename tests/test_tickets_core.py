@@ -2,14 +2,21 @@ import json
 import re
 from datetime import datetime
 
+import pytest
+
 from tickets_core import (
     CATEGORIES,
+    DEFAULT_HOURS,
     TicketStore,
     channel_name_for,
     format_duration,
+    hours_from_json,
+    hours_to_json,
+    hours_to_text,
     is_support_time,
     load_percent,
     new_case_id,
+    parse_hours,
     support_hours_lines,
     waiting_room_name,
 )
@@ -208,3 +215,368 @@ def test_load_corrupt_file_is_renamed(tmp_path, capsys):
     again.load()
     assert not path.exists()
     assert (tmp_path / "tickets.json.corrupt").read_text(encoding="utf-8") == "[1, 2]"
+
+
+# --- Nicht-UTF-8-Datei -------------------------------------------------------
+def test_load_non_utf8_file_is_renamed(tmp_path, capsys):
+    path = tmp_path / "tickets.json"
+    path.write_bytes(b"\xff\xfe\x00")
+    store = TicketStore(path)
+    store.load()  # darf nicht werfen
+    assert store.open_tickets() == []
+    assert not path.exists()
+    assert (tmp_path / "tickets.json.corrupt").read_bytes() == b"\xff\xfe\x00"
+    assert "tickets.json" in capsys.readouterr().out
+
+
+# --- Supportzeiten mit eigener Tabelle ---------------------------------------
+CUSTOM = {
+    0: None,
+    1: None,
+    2: (10 * 60, 12 * 60),  # Mittwoch 10:00-12:00
+    3: None,
+    4: (0, 1440),            # Freitag ganztägig
+    5: None,
+    6: (8 * 60 + 30, 1440),
+}
+
+
+def test_default_hours_table_matches_old_behaviour():
+    assert DEFAULT_HOURS[0] == (16 * 60, 20 * 60)
+    assert DEFAULT_HOURS[4] == (16 * 60, 1440)
+    assert support_hours_lines(None) == support_hours_lines()
+    # 2026-11-25 ist ein Mittwoch: Standard 16-20
+    assert not is_support_time(datetime(2026, 11, 25, 10, 30))
+    assert is_support_time(datetime(2026, 11, 25, 16, 0), None)
+
+
+def test_is_support_time_with_custom_hours():
+    assert is_support_time(datetime(2026, 11, 25, 10, 0), CUSTOM)
+    assert is_support_time(datetime(2026, 11, 25, 11, 59), CUSTOM)
+    assert not is_support_time(datetime(2026, 11, 25, 12, 0), CUSTOM)   # halboffen
+    assert not is_support_time(datetime(2026, 11, 25, 16, 30), CUSTOM)  # Standard wäre offen
+    assert not is_support_time(datetime(2026, 11, 23, 17, 0), CUSTOM)   # Montag geschlossen
+    assert is_support_time(datetime(2026, 11, 27, 0, 0), CUSTOM)        # Freitag ganztägig
+    assert is_support_time(datetime(2026, 11, 27, 23, 59), CUSTOM)
+    assert is_support_time(datetime(2026, 11, 29, 8, 30), CUSTOM)
+    assert not is_support_time(datetime(2026, 11, 29, 8, 29), CUSTOM)
+
+
+def test_support_hours_lines_with_custom_hours():
+    lines = support_hours_lines(CUSTOM)
+    assert len(lines) == 7
+    assert lines[0] == "Montag: geschlossen"
+    assert lines[2] == "Mittwoch: 10:00–12:00 Uhr"
+    assert lines[4] == "Freitag: 00:00–00:00 Uhr"
+    assert lines[6] == "Sonntag: 08:30–00:00 Uhr"
+
+
+# --- parse_hours / hours_to_text ---------------------------------------------
+FULL = """Montag: 16:00-20:00
+Dienstag: 16:00-20:00
+Mittwoch: 10:00-12:30
+Donnerstag: geschlossen
+Freitag: 16:00-00:00
+Samstag: -
+Sonntag: 08:00-20:00"""
+
+
+def test_parse_hours_valid():
+    hours = parse_hours(FULL)
+    assert hours == {
+        0: (960, 1200),
+        1: (960, 1200),
+        2: (600, 750),
+        3: None,
+        4: (960, 1440),
+        5: None,
+        6: (480, 1200),
+    }
+
+
+def test_parse_hours_tolerant_input():
+    text = """
+
+    mo : 16:00 – 20:00 Uhr
+DI:16:00-20:00 uhr
+MITTWOCH:   9:05  -  10:00
+
+do: ZU
+fr: Geschlossen
+Sa: –
+So: 08:00-24:00
+"""
+    hours = parse_hours(text)
+    assert hours[0] == (960, 1200)
+    assert hours[1] == (960, 1200)
+    assert hours[2] == (545, 600)
+    assert hours[3] is None
+    assert hours[4] is None
+    assert hours[5] is None
+    assert hours[6] == (480, 1440)  # 24:00 als Ende
+
+
+def test_parse_hours_midnight_end_and_all_day():
+    text = FULL.replace("Montag: 16:00-20:00", "Montag: 00:00-00:00")
+    assert parse_hours(text)[0] == (0, 1440)
+
+
+def test_hours_to_text_roundtrip():
+    assert parse_hours(hours_to_text(DEFAULT_HOURS)) == DEFAULT_HOURS
+    assert parse_hours(hours_to_text(CUSTOM)) == CUSTOM
+    text = hours_to_text(CUSTOM)
+    assert text.splitlines()[0] == "Montag: geschlossen"
+    assert text.splitlines()[2] == "Mittwoch: 10:00-12:00"
+    assert text.splitlines()[4] == "Freitag: 00:00-00:00"
+    assert len(text) <= 400
+
+
+def test_parse_hours_accepts_support_hours_lines_output():
+    # Die Anzeige ("16:00–20:00 Uhr") lässt sich wieder einlesen.
+    assert parse_hours("\n".join(support_hours_lines(CUSTOM))) == CUSTOM
+
+
+def _error(text):
+    with pytest.raises(ValueError) as info:
+        parse_hours(text)
+    return str(info.value)
+
+
+def test_parse_hours_error_invalid_time():
+    bad = FULL.replace("Mittwoch: 10:00-12:30", "Mittwoch: 25:00-26:00")
+    msg = _error(bad)
+    assert msg.startswith("Zeile 3: Ungültige Uhrzeit")
+    assert "25:00-26:00" in msg
+    assert _error(FULL.replace("10:00-12:30", "10:61-12:00")).startswith("Zeile 3: Ungültige Uhrzeit")
+    assert _error(FULL.replace("10:00-12:30", "zehn Uhr")).startswith("Zeile 3: Ungültige Uhrzeit")
+    assert _error(FULL.replace("10:00-12:30", "24:00-24:00")).startswith("Zeile 3: Ungültige Uhrzeit")
+    assert _error(FULL.replace("10:00-12:30", "10:00")).startswith("Zeile 3: Ungültige Uhrzeit")
+    assert _error(FULL.replace("10:00-12:30", "")).startswith("Zeile 3: Ungültige Uhrzeit")
+
+
+def test_parse_hours_error_end_before_start():
+    assert "Ende muss nach dem Start liegen" in _error(FULL.replace("10:00-12:30", "12:00-10:00"))
+    assert "Ende muss nach dem Start liegen" in _error(FULL.replace("10:00-12:30", "12:00-12:00"))
+    assert _error(FULL.replace("10:00-12:30", "12:00-10:00")).startswith("Zeile 3:")
+
+
+def test_parse_hours_error_missing_days():
+    text = "\n".join(FULL.splitlines()[:5])
+    msg = _error(text)
+    assert msg.startswith("Es fehlen Tage:")
+    assert "Samstag" in msg and "Sonntag" in msg
+    assert "Montag" not in msg
+    assert _error("").startswith("Es fehlen Tage:")
+
+
+def test_parse_hours_error_duplicate_day():
+    text = FULL + "\nmo: 10:00-11:00"
+    msg = _error(text)
+    assert "Tag doppelt" in msg and "Montag" in msg
+    assert msg.startswith("Zeile 8:")
+
+
+def test_parse_hours_error_unknown_day_and_format():
+    msg = _error(FULL.replace("Samstag", "Samsatg"))
+    assert msg.startswith("Zeile 6: Unbekannter Tag")
+    assert "Samsatg" in msg
+    msg = _error(FULL.replace("Dienstag: 16:00-20:00", "Dienstag 16:00-20:00"))
+    assert msg.startswith("Zeile 2: Ungültiges Format")
+
+
+def test_parse_hours_line_number_counts_blank_lines():
+    text = "\n\n" + FULL.replace("Mittwoch: 10:00-12:30", "Mittwoch: 99:00-12:00")
+    assert _error(text).startswith("Zeile 5:")
+
+
+def test_hours_json_roundtrip():
+    raw = hours_to_json(CUSTOM)
+    assert raw["0"] is None
+    assert raw["2"] == [600, 720]
+    assert json.loads(json.dumps(raw)) == raw
+    assert hours_from_json(json.loads(json.dumps(raw))) == CUSTOM
+
+
+@pytest.mark.parametrize("raw", [
+    None, [], "x", {}, {"0": None},
+    {**hours_to_json(CUSTOM), "7": None},
+    {**hours_to_json(CUSTOM), "2": [720, 600]},
+    {**hours_to_json(CUSTOM), "2": [600]},
+    {**hours_to_json(CUSTOM), "2": [600, 1441]},
+    {**hours_to_json(CUSTOM), "2": ["a", "b"]},
+    {**hours_to_json(CUSTOM), "2": [True, 700]},
+    {**hours_to_json(CUSTOM), "x": None},
+])
+def test_hours_from_json_rejects_malformed(raw):
+    assert hours_from_json(raw) is None
+
+
+# --- Einstellungen im Store --------------------------------------------------
+def test_settings_roundtrip(tmp_path):
+    path = tmp_path / "tickets.json"
+    store = TicketStore(path)
+    store.load()
+    assert store.get_setting("category_id") is None
+    assert store.get_setting("category_id", 7) == 7
+    store.set_settings({
+        "category_id": 1, "panel_channel_id": 2, "status_channel_id": 3,
+        "feedback_channel_id": 4, "waiting_room_id": 5,
+        "limit_general": 6, "limit_lead": 50, "hours": CUSTOM,
+    })
+    store.add(_ticket(9))
+    store.set_roles("general", 77)
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["settings"]["category_id"] == 1
+    assert data["settings"]["hours"]["2"] == [600, 720]  # JSON: Liste, String-Schlüssel
+    assert data["settings"]["hours"]["0"] is None
+
+    fresh = TicketStore(path)
+    fresh.load()
+    assert fresh.get_setting("panel_channel_id") == 2
+    assert fresh.get_setting("waiting_room_id") == 5
+    assert fresh.get_setting("limit_lead") == 50
+    assert fresh.get_setting("hours") == CUSTOM
+    assert fresh.role_id("general") == 77
+    assert len(fresh.open_tickets()) == 1
+
+
+def test_settings_missing_in_old_file(tmp_path):
+    path = tmp_path / "tickets.json"
+    path.write_text(json.dumps({"tickets": [], "roles": {"general": 5}}), encoding="utf-8")
+    store = TicketStore(path)
+    store.load()
+    assert store.get_setting("category_id") is None
+    assert store.get_setting("hours") is None
+    assert store.role_id("general") == 5
+
+
+def test_load_tolerates_malformed_settings(tmp_path):
+    path = tmp_path / "tickets.json"
+    good_hours = hours_to_json(CUSTOM)
+    path.write_text(json.dumps({"tickets": [], "roles": {}, "settings": {
+        "category_id": "123",          # kein int
+        "panel_channel_id": True,      # bool ist kein int
+        "status_channel_id": 3.5,      # float
+        "feedback_channel_id": 44,     # gültig
+        "waiting_room_id": None,
+        "limit_general": 0,            # außerhalb 1..50
+        "limit_lead": 51,
+        "hours": {"0": [900, 800]},    # ungültig
+        "unbekannt": 5,
+    }}), encoding="utf-8")
+    store = TicketStore(path)
+    store.load()
+    assert store.get_setting("category_id") is None
+    assert store.get_setting("panel_channel_id") is None
+    assert store.get_setting("status_channel_id") is None
+    assert store.get_setting("feedback_channel_id") == 44
+    assert store.get_setting("waiting_room_id") is None
+    assert store.get_setting("limit_general") is None
+    assert store.get_setting("limit_lead") is None
+    assert store.get_setting("hours") is None
+    assert store.get_setting("unbekannt") is None
+    assert not path.with_name("tickets.json.corrupt").exists()
+
+    for bad in ([1, 2], "x", 5, None):
+        path.write_text(json.dumps({"tickets": [], "roles": {}, "settings": bad}), encoding="utf-8")
+        again = TicketStore(path)
+        again.load()
+        assert again.get_setting("feedback_channel_id") is None
+
+    path.write_text(json.dumps({"settings": {"hours": good_hours, "limit_general": 3}}), encoding="utf-8")
+    ok = TicketStore(path)
+    ok.load()
+    assert ok.get_setting("hours") == CUSTOM
+    assert ok.get_setting("limit_general") == 3
+
+
+def test_set_setting_and_set_settings_save_once(tmp_path, monkeypatch):
+    store = TicketStore(tmp_path / "tickets.json")
+    saves = []
+    original = store.save
+    monkeypatch.setattr(store, "save", lambda: (saves.append(1), original())[1])
+
+    store.set_setting("category_id", 11)
+    assert len(saves) == 1
+    store.set_settings({"limit_general": 3, "limit_lead": 4})
+    assert len(saves) == 2
+    store.set_settings({"hours": CUSTOM, "status_channel_id": 8, "feedback_channel_id": 9})
+    assert len(saves) == 3
+
+    fresh = TicketStore(tmp_path / "tickets.json")
+    fresh.load()
+    assert fresh.get_setting("category_id") == 11
+    assert fresh.get_setting("limit_general") == 3
+    assert fresh.get_setting("limit_lead") == 4
+    assert fresh.get_setting("feedback_channel_id") == 9
+
+
+def test_clear_setting(tmp_path):
+    path = tmp_path / "tickets.json"
+    store = TicketStore(path)
+    store.set_setting("category_id", 11)
+    store.clear_setting("category_id")
+    store.clear_setting("category_id")  # schon weg: kein Fehler
+    assert store.get_setting("category_id") is None
+    fresh = TicketStore(path)
+    fresh.load()
+    assert fresh.get_setting("category_id") is None
+
+
+def test_set_setting_rejects_invalid_values(tmp_path):
+    path = tmp_path / "tickets.json"
+    store = TicketStore(path)
+    store.set_setting("limit_general", 4)
+    for key, value in [
+        ("limit_general", 0), ("limit_general", 51), ("limit_lead", "3"), ("limit_lead", True),
+        ("category_id", "1"), ("category_id", True), ("category_id", 1.5),
+        ("hours", {0: (10, 5)}), ("hours", "x"), ("hours", {0: None}),
+        ("unbekannt", 1),
+    ]:
+        with pytest.raises(ValueError):
+            store.set_setting(key, value)
+    # set_settings ist alles-oder-nichts
+    with pytest.raises(ValueError):
+        store.set_settings({"limit_lead": 9, "limit_general": 99})
+    assert store.get_setting("limit_lead") is None
+    assert store.get_setting("limit_general") == 4
+
+
+def test_set_setting_rolls_back_when_save_fails(tmp_path, monkeypatch):
+    store = TicketStore(tmp_path / "tickets.json")
+    store.set_setting("limit_general", 4)
+
+    def boom():
+        raise OSError("voll")
+
+    monkeypatch.setattr(store, "save", boom)
+    with pytest.raises(OSError):
+        store.set_setting("limit_general", 9)
+    with pytest.raises(OSError):
+        store.set_settings({"limit_lead": 2, "category_id": 5})
+    with pytest.raises(OSError):
+        store.clear_setting("limit_general")
+    assert store.get_setting("limit_general") == 4
+    assert store.get_setting("limit_lead") is None
+    assert store.get_setting("category_id") is None
+
+
+def test_set_setting_tuple_hours_become_lists_in_json(tmp_path):
+    path = tmp_path / "tickets.json"
+    store = TicketStore(path)
+    store.set_setting("hours", DEFAULT_HOURS)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["settings"]["hours"]["0"] == [960, 1200]
+    assert store.get_setting("hours") == DEFAULT_HOURS
+
+
+def test_limit_for_default_and_override(tmp_path):
+    store = TicketStore(tmp_path / "tickets.json")
+    assert store.limit_for("general") == CATEGORIES["general"].limit == 5
+    assert store.limit_for("lead") == 5
+    store.set_setting("limit_general", 12)
+    assert store.limit_for("general") == 12
+    assert store.limit_for("lead") == 5
+    store.clear_setting("limit_general")
+    assert store.limit_for("general") == 5

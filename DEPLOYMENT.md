@@ -67,9 +67,10 @@ git push origin main
 
 Erste Inbetriebnahme (und nach jedem Wechsel des Speicherorts):
 
-- **Bot-Rechte:** Kanäle verwalten (auch direkt am Warteraum-Sprachkanal, sonst klappt die Umbenennung nicht), Mitglieder sehen (Members Intent, für die Team-Liste), Nachrichten senden, Nachrichtenverlauf lesen, Dateien anhängen, Links einbetten.
+- **Bot-Rechte:** Kanäle verwalten (auch direkt am Warteraum-Sprachkanal, sonst klappt die Umbenennung nicht), Nachrichten senden, Nachrichtenverlauf lesen, Dateien anhängen, Links einbetten.
+- **Members Intent:** Der „Server Members Intent“ (für die Team-Liste) ist ein privilegierter Intent und wird im Developer Portal unter Bot aktiviert, er ist kein Bot-Recht.
 - **Team-Rollen:** Die Support- und die Leitungsrolle müssen auf „erwähnbar“ stehen, oder der Bot braucht das Recht, alle Rollen zu erwähnen. Sonst wird das Team im Ticket nicht gepingt.
-- **Einrichten:** Einmal `/ticket-setup` ausführen (`support_rolle`, `leitung_rolle`). Fehlt das Panel, mit `/ticket-panel` im Panel-Kanal neu posten. Ohne `/ticket-setup` können keine Tickets erstellt werden.
-- **Speicher:** Rollen und offene Tickets liegen in `data/tickets.json`. Auf Altare prüfen, ob `data/` ein Deployment überlebt. Wenn nicht, die Umgebungsvariable `TICKETS_DATA_PATH` auf einen persistenten Pfad setzen. Sonst sind nach jedem Deploy Rollen und offene Tickets weg (offene Ticket-Kanäle können dann von Admins über `Schließen` gelöscht werden).
+- **Einrichten:** Einmal `/ticket-config` ausführen (nur Administratoren und Server-Owner): Rollen, Kanäle, Limits und Support-Zeiten lassen sich dort per Auswahl und Formular ändern, `Panel neu posten` und `Status aktualisieren` wenden sie sofort an. Gespeicherte Werte haben Vorrang vor den Umgebungsvariablen. `/ticket-setup` (`support_rolle`, `leitung_rolle`) setzt nur die Team-Rollen und bleibt als Kurzform, `/ticket-panel` postet das Panel in den aktuellen Kanal. Ohne gesetzte Rollen können keine Tickets erstellt werden.
+- **Speicher:** Rollen, Einstellungen und offene Tickets liegen in `data/tickets.json`. Auf Altare prüfen, ob `data/` ein Deployment überlebt. Wenn nicht, die Umgebungsvariable `TICKETS_DATA_PATH` auf einen persistenten Pfad setzen. Sonst sind nach jedem Deploy Rollen, Einstellungen und offene Tickets weg (offene Ticket-Kanäle können dann von Admins über `Schließen` gelöscht werden).
 - **Banner (optional):** Bild unter `assets/support.png` ablegen, dann erscheint es im Panel. Ohne Bild läuft alles ohne Banner.
 - **Aufräumen:** Nach erfolgreichem Test können das alte GalaxyBot-Panel und der PowerBot-Status entfernt werden.
