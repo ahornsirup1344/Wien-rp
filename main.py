@@ -10,6 +10,7 @@ from discord import app_commands
 
 import logdb
 import roles_system
+import tickets_system
 
 ASSETS = Path(__file__).parent / "assets"
 WELCOME_BANNER = ASSETS / "willkommen.png"
@@ -160,6 +161,7 @@ _panels_checked = False
 async def setup_hook():
     logdb.init()
     roles_system.register(client, tree)
+    tickets_system.register(client, tree)
     await tree.sync()
 
 
@@ -170,6 +172,7 @@ async def on_ready():
     if not _panels_checked:  # on_ready kann bei Reconnects mehrfach feuern
         _panels_checked = True
         await roles_system.ensure_all_panels(client)
+        await tickets_system.ensure_all_panels(client)
 
 
 @client.event

@@ -10,6 +10,7 @@ from tickets_core import (
     load_percent,
     new_case_id,
     support_hours_lines,
+    waiting_room_name,
 )
 
 
@@ -125,3 +126,8 @@ def test_duration_format_edges():
     assert format_duration(3600) == "1h"
     assert format_duration(3661) == "1h 1m 1s"
     assert format_duration(-5) == "0s"
+
+
+def test_waiting_room_name():
+    assert waiting_room_name(True) == "🎫︱🟢 Warteraum"
+    assert waiting_room_name(False) == "🎫︱🔴 Warteraum"

@@ -6,14 +6,19 @@ from pathlib import Path
 
 import discord
 from discord import app_commands
+from discord.ext import tasks
 
 from tickets_core import (
     CATEGORIES,
+    VIENNA,
     TicketStore,
     channel_name_for,
     format_duration,
+    is_support_time,
     load_percent,
     new_case_id,
+    support_hours_lines,
+    waiting_room_name,
 )
 
 PURPLE = 0x8B3DFF
@@ -27,6 +32,9 @@ FEEDBACK_CHANNEL_ID = int(os.environ.get("TICKET_FEEDBACK_CHANNEL_ID", "15189890
 WAITING_ROOM_CHANNEL_ID = int(os.environ.get("TICKET_WAITING_ROOM_ID", "1513926562318123132"))
 
 TICKET_PANEL_TITLE = "🎫 SUPPORT"
+STATUS_TITLE = "🎫 Support-Infos"
+STATUS_INTERVAL_MINUTES = 5
+MAX_TEAM_LISTED = 15
 BANNER = Path(__file__).parent / "assets" / "support.png"
 
 store = TicketStore(Path(__file__).parent / "data" / "tickets.json")
@@ -443,7 +451,11 @@ class TicketView(discord.ui.View):
             store.save()
         except OSError as exc:
             print(f"[tickets] Übernahme konnte nicht gespeichert werden: {exc}", flush=True)
-        await interaction.response.edit_message(embed=ticket_embed(ticket, interaction.guild), view=self)
+        try:
+            await interaction.response.edit_message(embed=ticket_embed(ticket, interaction.guild))
+        except discord.HTTPException as exc:
+            print(f"[tickets] Ticket-Nachricht konnte nicht aktualisiert werden: {exc}", flush=True)
+            await _say(interaction, "Übernommen, aber die Anzeige konnte nicht aktualisiert werden.")
         try:
             await interaction.followup.send(
                 f"✅ {interaction.user.mention} hat das Ticket übernommen.",
@@ -536,9 +548,109 @@ class CloseRequestView(discord.ui.View):
         )
 
 
+# --- Status (Support-Infos) und Warteraum ---------------------------------------------
+def status_embed(guild: discord.Guild, now: datetime | None = None) -> discord.Embed:
+    now = now.astimezone(VIENNA) if now is not None else datetime.now(VIENNA)
+    embed = discord.Embed(title=STATUS_TITLE, color=PURPLE)
+
+    role_id = store.role_id("general")
+    role = guild.get_role(role_id) if role_id is not None else None
+    embed.add_field(
+        name="Support Rolle", value=role.mention if role else "noch nicht eingerichtet", inline=False
+    )
+
+    lines = []
+    for category in CATEGORIES.values():
+        percent = load_percent(len(store.open_tickets(category.key)), category.limit)
+        lines.append(f"• {category.label} {percent} %")
+    embed.add_field(name="Support Auslastung", value="\n".join(lines), inline=False)
+
+    members = role.members if role else []
+    if members:
+        team = ", ".join(member.mention for member in members[:MAX_TEAM_LISTED])
+        if len(members) > MAX_TEAM_LISTED:
+            team += f" +{len(members) - MAX_TEAM_LISTED} weitere"
+    else:
+        team = "—"
+    embed.add_field(name="Team", value=team, inline=False)
+
+    dot = "🟢" if is_support_time(now) else "🔴"
+    embed.add_field(name="Voice-Support", value=f"<#{WAITING_ROOM_CHANNEL_ID}> {dot}", inline=False)
+    embed.add_field(name="Support-Zeiten", value="\n".join(support_hours_lines()), inline=False)
+    embed.set_footer(text=f"Wien RP Bot • Zuletzt aktualisiert: {now:%d.%m.%Y %H:%M:%S}")
+    return embed
+
+
+async def update_status(client: discord.Client) -> None:
+    """Räumt verwaiste Tickets auf, aktualisiert die Status-Nachricht und den Warteraum-Namen."""
+    guild = client.get_guild(GUILD_ID)
+    if guild is None:
+        return
+
+    # Einträge ohne existierenden Kanal (von Hand gelöscht) aufräumen.
+    for stale in [t for t in store.open_tickets() if guild.get_channel(t["channel_id"]) is None]:
+        try:
+            store.remove(stale["channel_id"])
+        except OSError as exc:
+            print(f"[status] Aufräumen fehlgeschlagen: {exc}", flush=True)
+
+    channel = guild.get_channel(STATUS_CHANNEL_ID)
+    if channel is None:
+        print(f"[status] Kanal {STATUS_CHANNEL_ID} nicht gefunden.", flush=True)
+    else:
+        try:
+            embed = status_embed(guild)
+            existing = None
+            async for message in channel.history(limit=50):
+                if (
+                    message.author.id == client.user.id
+                    and message.embeds
+                    and message.embeds[0].title == STATUS_TITLE
+                ):
+                    existing = message
+                    break
+            if existing is not None:
+                await existing.edit(embed=embed)
+            else:
+                await channel.send(embed=embed)
+        except discord.Forbidden:
+            print(f"[status] Keine Berechtigung in Kanal {STATUS_CHANNEL_ID}.", flush=True)
+        except discord.HTTPException as exc:
+            print(f"[status] Status-Nachricht fehlgeschlagen: {exc}", flush=True)
+
+    room = guild.get_channel(WAITING_ROOM_CHANNEL_ID)
+    if room is None:
+        print(f"[status] Warteraum {WAITING_ROOM_CHANNEL_ID} nicht gefunden.", flush=True)
+        return
+    wanted = waiting_room_name(is_support_time(datetime.now(VIENNA)))
+    if room.name != wanted:  # Discord erlaubt nur 2 Umbenennungen pro 10 Minuten
+        try:
+            await room.edit(name=wanted, reason="Supportzeiten")
+        except discord.Forbidden:
+            print("[status] Keine Berechtigung, den Warteraum umzubenennen.", flush=True)
+        except discord.HTTPException as exc:
+            print(f"[status] Warteraum konnte nicht umbenannt werden: {exc}", flush=True)
+
+
+_client: discord.Client | None = None
+
+
+@tasks.loop(minutes=STATUS_INTERVAL_MINUTES)
+async def _status_loop():
+    # Der erste Durchlauf startet sofort. Ein Fehler darf die Schleife nicht beenden.
+    try:
+        await update_status(_client)
+    except Exception as exc:
+        print(f"[status] Aktualisierung fehlgeschlagen: {exc!r}", flush=True)
+
+
+@_status_loop.error
+async def _status_loop_error(exc: BaseException):
+    print(f"[status] Fehler in der Status-Schleife: {exc!r}", flush=True)
+
+
 # --- Panel posten und Anbindung --------------------------------------------------------
-async def ensure_all_panels(client: discord.Client) -> None:
-    """Postet das Ticket-Panel, wenn es im Kanal noch keins gibt (kein Doppelpost bei Neustart)."""
+async def _ensure_ticket_panel(client: discord.Client) -> None:
     channel = client.get_channel(TICKET_PANEL_CHANNEL_ID)
     if channel is None:
         print(f"[panel] Kanal {TICKET_PANEL_CHANNEL_ID} nicht gefunden.", flush=True)
@@ -555,6 +667,17 @@ async def ensure_all_panels(client: discord.Client) -> None:
         print(f"[panel] '{TICKET_PANEL_TITLE}' in #{channel.name} gepostet.", flush=True)
     except discord.Forbidden:
         print(f"[panel] Keine Berechtigung in Kanal {TICKET_PANEL_CHANNEL_ID}.", flush=True)
+    except discord.HTTPException as exc:
+        print(f"[panel] Panel konnte nicht gepostet werden: {exc}", flush=True)
+
+
+async def ensure_all_panels(client: discord.Client) -> None:
+    """Postet das Ticket-Panel, wenn es im Kanal noch keins gibt, und startet die Status-Schleife."""
+    global _client
+    _client = client
+    await _ensure_ticket_panel(client)
+    if not _status_loop.is_running():  # nicht doppelt starten (Reconnect)
+        _status_loop.start()
 
 
 def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
@@ -565,8 +688,38 @@ def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
     @app_commands.default_permissions(administrator=True)
     @app_commands.guild_only()
     async def ticket_panel(interaction: discord.Interaction):
-        await interaction.channel.send(**panel_kwargs())
-        await interaction.response.send_message("✅ Panel gepostet.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await interaction.channel.send(**panel_kwargs())
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"[tickets] Panel konnte nicht gepostet werden: {exc}", flush=True)
+            await _reply(interaction, "❌ Ich darf hier keine Nachricht senden.")
+            return
+        await _reply(interaction, "✅ Panel gepostet.")
+
+    @tree.command(name="ticket-setup", description="Legt die Team-Rollen für das Ticket-System fest.")
+    @app_commands.describe(
+        support_rolle="Rolle des allgemeinen Supports",
+        leitung_rolle="Rolle der Leitungsebene",
+    )
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def ticket_setup(
+        interaction: discord.Interaction, support_rolle: discord.Role, leitung_rolle: discord.Role
+    ):
+        try:
+            store.set_roles("general", support_rolle.id)
+            store.set_roles("lead", leitung_rolle.id)
+        except OSError as exc:
+            print(f"[tickets] Team-Rollen konnten nicht gespeichert werden: {exc}", flush=True)
+            await interaction.response.send_message("❌ Konnte nicht gespeichert werden.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"✅ Team-Rollen gespeichert: Support {support_rolle.mention}, "
+            f"Leitungsebene {leitung_rolle.mention}",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     client.add_view(TicketPanelView())
     client.add_view(TicketView())

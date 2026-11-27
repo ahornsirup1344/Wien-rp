@@ -74,6 +74,11 @@ def support_hours_lines() -> list[str]:
     return lines
 
 
+def waiting_room_name(is_open: bool) -> str:
+    """Name des Voice-Warteraums: grün während der Supportzeiten, sonst rot."""
+    return f"🎫︱{'🟢' if is_open else '🔴'} Warteraum"
+
+
 # --- Kanalname ---------------------------------------------------------------
 _PREFIX = "willkommen-"
 _MAX_CHANNEL_NAME = 100
