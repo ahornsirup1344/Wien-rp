@@ -62,3 +62,14 @@ git push origin main
 - Den Discord-Token **nie** ins Repo committen. Er gehört nur in die Umgebungsvariablen bei Altare.
 - Lokal den Token in einer `.env` halten und diese per `.gitignore` ausschließen.
 - Der Bot braucht eine `requirements.txt` und die Startdatei `main.py` im Hauptordner, sonst schlägt das Deploy fehl.
+
+## Ticket-System
+
+Erste Inbetriebnahme (und nach jedem Wechsel des Speicherorts):
+
+- **Bot-Rechte:** Kanäle verwalten (auch direkt am Warteraum-Sprachkanal, sonst klappt die Umbenennung nicht), Mitglieder sehen (Members Intent, für die Team-Liste), Nachrichten senden, Nachrichtenverlauf lesen, Dateien anhängen, Links einbetten.
+- **Team-Rollen:** Die Support- und die Leitungsrolle müssen auf „erwähnbar“ stehen, oder der Bot braucht das Recht, alle Rollen zu erwähnen. Sonst wird das Team im Ticket nicht gepingt.
+- **Einrichten:** Einmal `/ticket-setup` ausführen (`support_rolle`, `leitung_rolle`). Fehlt das Panel, mit `/ticket-panel` im Panel-Kanal neu posten. Ohne `/ticket-setup` können keine Tickets erstellt werden.
+- **Speicher:** Rollen und offene Tickets liegen in `data/tickets.json`. Auf Altare prüfen, ob `data/` ein Deployment überlebt. Wenn nicht, die Umgebungsvariable `TICKETS_DATA_PATH` auf einen persistenten Pfad setzen. Sonst sind nach jedem Deploy Rollen und offene Tickets weg (offene Ticket-Kanäle können dann von Admins über `Schließen` gelöscht werden).
+- **Banner (optional):** Bild unter `assets/support.png` ablegen, dann erscheint es im Panel. Ohne Bild läuft alles ohne Banner.
+- **Aufräumen:** Nach erfolgreichem Test können das alte GalaxyBot-Panel und der PowerBot-Status entfernt werden.

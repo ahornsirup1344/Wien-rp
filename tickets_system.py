@@ -37,7 +37,10 @@ STATUS_INTERVAL_MINUTES = 5
 MAX_TEAM_LISTED = 15
 BANNER = Path(__file__).parent / "assets" / "support.png"
 
-store = TicketStore(Path(__file__).parent / "data" / "tickets.json")
+# Pfad per Umgebungsvariable TICKETS_DATA_PATH änderbar (Standard: data/tickets.json).
+# Achtung bei Altare: Dateien im Projektordner werden bei einem Deployment ersetzt.
+# Für dauerhafte Rollen und offene Tickets TICKETS_DATA_PATH auf einen persistenten Speicher zeigen lassen.
+store = TicketStore(Path(os.environ.get("TICKETS_DATA_PATH", Path(__file__).parent / "data" / "tickets.json")))
 
 # Prüfung, Kanalerstellung und Speichern müssen zusammen passieren, sonst entstehen
 # bei zwei schnellen Klicks zwei Tickets.
@@ -106,6 +109,49 @@ def ticket_embed(ticket: dict, guild) -> discord.Embed:
     return embed
 
 
+def _prune_stale(guild) -> None:
+    """Entfernt Tickets, deren Kanal nicht mehr existiert, mit nur einem Schreibvorgang.
+
+    Tut nichts, solange der Cache der Guild nicht verlässlich ist (Server nicht verfügbar,
+    keine Kanäle, Support-Kategorie fehlt), sonst würde ein Cache-Aussetzer alle Tickets löschen."""
+    if guild.unavailable or not guild.channels:
+        return
+    if not isinstance(guild.get_channel(TICKET_CATEGORY_ID), discord.CategoryChannel):
+        return
+    stale = [t["channel_id"] for t in store.open_tickets() if guild.get_channel(t["channel_id"]) is None]
+    if not stale:
+        return
+    try:
+        removed = store.remove_many(stale)
+        print(f"[tickets] {removed} verwaiste(s) Ticket(s) aufgeräumt.", flush=True)
+    except OSError as exc:
+        print(f"[tickets] Aufräumen fehlgeschlagen: {exc}", flush=True)
+
+
+async def refresh_panel(guild) -> None:
+    """Aktualisiert die Auslastung im Ticket-Panel. Ein Fehler hier darf nie den Ablauf stören."""
+    try:
+        channel = guild.get_channel(TICKET_PANEL_CHANNEL_ID)
+        me = guild.me
+        if channel is None or me is None:
+            return
+        async for message in channel.history(limit=50):
+            if (
+                message.author.id == me.id
+                and message.embeds
+                and message.embeds[0].title == TICKET_PANEL_TITLE
+            ):
+                # Der Banner bleibt als Anhang erhalten, attachment://support.png wird weiter aufgelöst.
+                await message.edit(embed=panel_embed(store))
+                return
+    except discord.Forbidden:
+        print(f"[panel] Keine Berechtigung, das Panel in Kanal {TICKET_PANEL_CHANNEL_ID} zu aktualisieren.", flush=True)
+    except discord.HTTPException as exc:
+        print(f"[panel] Panel konnte nicht aktualisiert werden: {exc}", flush=True)
+    except Exception as exc:
+        print(f"[panel] Panel-Aktualisierung fehlgeschlagen: {exc!r}", flush=True)
+
+
 # --- Panel ------------------------------------------------------------------------
 class TicketPanelView(discord.ui.View):
     def __init__(self):
@@ -125,10 +171,10 @@ class TicketPanelView(discord.ui.View):
         try:
             await create_ticket(interaction, select.values[0])
         finally:
-            # Auswahl zurücksetzen, damit wieder der Platzhalter angezeigt wird.
+            # Auswahl zurücksetzen (Platzhalter) und Auslastung aktualisieren, in einer Bearbeitung.
             if interaction.message is not None:
                 try:
-                    await interaction.message.edit(view=TicketPanelView())
+                    await interaction.message.edit(embed=panel_embed(store), view=TicketPanelView())
                 except discord.HTTPException:
                     pass
 
@@ -164,12 +210,7 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
     channel = None
     ticket = None
     async with _create_lock:
-        # Einträge ohne existierenden Kanal (von Hand gelöscht) aufräumen.
-        for stale in [t for t in store.open_tickets() if guild.get_channel(t["channel_id"]) is None]:
-            try:
-                store.remove(stale["channel_id"])
-            except OSError as exc:
-                print(f"[tickets] Aufräumen fehlgeschlagen: {exc}", flush=True)
+        _prune_stale(guild)  # Einträge ohne existierenden Kanal (von Hand gelöscht)
 
         open_in_category = store.open_tickets(category_key)
         own = next((t for t in open_in_category if t["user_id"] == user.id), None)
@@ -243,6 +284,7 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
     except (discord.Forbidden, discord.HTTPException) as exc:
         print(f"[tickets] Ticket-Nachricht fehlgeschlagen in {channel.id}: {exc}", flush=True)
     await _reply(interaction, f"✅ Dein Ticket wurde erstellt: {channel.mention}")
+    await refresh_panel(guild)
 
 
 # --- Ticket-Buttons, Schließen und Bewertung -------------------------------------------
@@ -332,6 +374,7 @@ async def finish_ticket(channel, ticket: dict, rating: int | None) -> None:
         print(f"[tickets] Ticket konnte nicht aus dem Speicher entfernt werden: {exc}", flush=True)
     _pending_requests.discard(channel.id)
     _closing.discard(channel.id)
+    await refresh_panel(channel.guild)
     try:
         await channel.send(f"🗑️ Dieses Ticket wird in {DELETE_DELAY} Sekunden gelöscht.")
     except (discord.Forbidden, discord.HTTPException) as exc:
@@ -409,13 +452,28 @@ class TicketView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
+    async def _close_ghost(self, interaction: discord.Interaction) -> None:
+        """Ticket-Kanal ohne Speichereintrag (z. B. nach einem Deploy): nur Admins dürfen ihn löschen."""
+        channel = interaction.channel
+        perms = getattr(interaction.user, "guild_permissions", None)
+        is_admin = perms is not None and perms.administrator
+        if channel is None or getattr(channel, "category_id", None) != TICKET_CATEGORY_ID or not is_admin:
+            await _say(interaction, MSG_GONE)
+            return
+        await _say(interaction, "Dieses Ticket ist nicht mehr im System. Der Kanal wird in 5 Sekunden gelöscht.")
+        await asyncio.sleep(5)
+        try:
+            await channel.delete(reason="Ticket ohne Eintrag von Admin geschlossen")
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"[tickets] Kanal {channel.id} konnte nicht gelöscht werden: {exc}", flush=True)
+
     @discord.ui.button(
         label="Schließen", emoji="❌", style=discord.ButtonStyle.danger, custom_id="wienrp:ticket:close"
     )
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         ticket = store.get_by_channel(interaction.channel_id)
         if ticket is None:
-            await _say(interaction, MSG_GONE)
+            await self._close_ghost(interaction)
             return
         if not is_team(interaction.user, ticket):
             if interaction.user.id == ticket["user_id"]:
@@ -541,11 +599,14 @@ class CloseRequestView(discord.ui.View):
         if ticket is None:
             return
         _pending_requests.discard(ticket["channel_id"])
-        await interaction.response.edit_message(
-            content=f"❌ Die Schließungs-Anfrage wurde von {interaction.user.mention} abgelehnt.",
-            view=None,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        try:
+            await interaction.response.edit_message(
+                content=f"❌ Die Schließungs-Anfrage wurde von {interaction.user.mention} abgelehnt.",
+                view=None,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            print(f"[tickets] Ablehnung konnte nicht angezeigt werden: {exc}", flush=True)
 
 
 # --- Status (Support-Infos) und Warteraum ---------------------------------------------
@@ -587,12 +648,8 @@ async def update_status(client: discord.Client) -> None:
     if guild is None:
         return
 
-    # Einträge ohne existierenden Kanal (von Hand gelöscht) aufräumen.
-    for stale in [t for t in store.open_tickets() if guild.get_channel(t["channel_id"]) is None]:
-        try:
-            store.remove(stale["channel_id"])
-        except OSError as exc:
-            print(f"[status] Aufräumen fehlgeschlagen: {exc}", flush=True)
+    _prune_stale(guild)  # Einträge ohne existierenden Kanal (von Hand gelöscht)
+    await refresh_panel(guild)
 
     channel = guild.get_channel(STATUS_CHANNEL_ID)
     if channel is None:
@@ -708,8 +765,7 @@ def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
         interaction: discord.Interaction, support_rolle: discord.Role, leitung_rolle: discord.Role
     ):
         try:
-            store.set_roles("general", support_rolle.id)
-            store.set_roles("lead", leitung_rolle.id)
+            store.set_roles_many({"general": support_rolle.id, "lead": leitung_rolle.id})
         except OSError as exc:
             print(f"[tickets] Team-Rollen konnten nicht gespeichert werden: {exc}", flush=True)
             await interaction.response.send_message("❌ Konnte nicht gespeichert werden.", ephemeral=True)
@@ -720,6 +776,10 @@ def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        try:
+            await update_status(interaction.client)  # Support-Infos sofort aktualisieren
+        except Exception as exc:
+            print(f"[status] Aktualisierung nach /ticket-setup fehlgeschlagen: {exc!r}", flush=True)
 
     client.add_view(TicketPanelView())
     client.add_view(TicketView())

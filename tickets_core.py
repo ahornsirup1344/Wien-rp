@@ -6,6 +6,7 @@ import random
 import re
 import tempfile
 from dataclasses import dataclass
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -104,17 +105,48 @@ class TicketStore:
     def load(self) -> None:
         self._tickets, self._roles = [], {}
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return  # fehlende oder kaputte Datei: leer starten
+            text = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return  # noch keine Datei: leer starten
+        except OSError as exc:
+            print(f"[tickets] {self.path} konnte nicht gelesen werden: {exc}", flush=True)
+            return
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
         if not isinstance(data, dict):
+            self._set_aside_corrupt()
             return
         tickets = data.get("tickets")
         roles = data.get("roles")
         if isinstance(tickets, list):
-            self._tickets = [t for t in tickets if isinstance(t, dict)]
+            self._tickets = [t for t in tickets if self._valid_ticket(t)]
         if isinstance(roles, dict):
-            self._roles = {str(k): int(v) for k, v in roles.items() if isinstance(v, int)}
+            self._roles = {str(k): v for k, v in roles.items() if isinstance(v, int)}
+
+    @staticmethod
+    def _valid_ticket(ticket) -> bool:
+        return (
+            isinstance(ticket, dict)
+            and isinstance(ticket.get("channel_id"), int)
+            and not isinstance(ticket.get("channel_id"), bool)
+            and isinstance(ticket.get("category"), str)
+            and "user_id" in ticket
+        )
+
+    def _set_aside_corrupt(self) -> None:
+        """Kaputte Datei als <name>.corrupt beiseitelegen, damit sie nicht überschrieben wird."""
+        target = self.path.with_name(self.path.name + ".corrupt")
+        print(
+            f"[tickets] WARNUNG: {self.path} ist beschädigt, wird nach {target.name} verschoben "
+            f"und leer gestartet.",
+            flush=True,
+        )
+        try:
+            os.replace(self.path, target)
+        except OSError:
+            pass
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,11 +179,25 @@ class TicketStore:
         self._tickets = [t for t in self._tickets if t["channel_id"] != channel_id]
         self.save()
 
+    def remove_many(self, channel_ids: Iterable[int]) -> int:
+        """Entfernt mehrere Tickets mit nur einem Schreibvorgang. Gibt die Anzahl zurück."""
+        wanted = set(channel_ids)
+        kept = [t for t in self._tickets if t["channel_id"] not in wanted]
+        removed = len(self._tickets) - len(kept)
+        if removed:
+            self._tickets = kept
+            self.save()
+        return removed
+
     def open_tickets(self, category: str | None = None) -> list[dict]:
         return [t for t in self._tickets if category is None or t["category"] == category]
 
     def set_roles(self, category: str, role_id: int) -> None:
         self._roles[category] = role_id
+        self.save()
+
+    def set_roles_many(self, mapping: dict[str, int]) -> None:
+        self._roles.update(mapping)
         self.save()
 
     def role_id(self, category: str) -> int | None:
