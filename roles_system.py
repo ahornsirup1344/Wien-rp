@@ -9,13 +9,20 @@ import discord
 from discord import app_commands
 
 import captcha
+import logdb
 
 PURPLE = 0x8B3DFF
+
+
+async def _log(event: str, interaction: discord.Interaction, details: str = "") -> None:
+    guild = getattr(interaction, "guild", None)
+    await logdb.alog(event, interaction.user, getattr(guild, "id", None), details)
 
 # --- Rollen (IDs aus dem Server ausgelesen) ----------------------------------
 VERIFY_ROLE_ID = 1513926559302684828   # "Verify✅️"
 CITIZEN_ROLE_ID = 1513926559302684829  # "Wien Rp Bürger"
-GRANT_ON_VERIFY = (VERIFY_ROLE_ID, CITIZEN_ROLE_ID)
+EXEC_RP_START_ROLE_ID = 1541412814802133092  # "Exec RP Start"
+GRANT_ON_VERIFY = (VERIFY_ROLE_ID, CITIZEN_ROLE_ID, EXEC_RP_START_ROLE_ID)
 
 # --- Kanäle ------------------------------------------------------------------
 VERIFY_CHANNEL_ID = int(os.environ.get("VERIFY_CHANNEL_ID", "1513926561081069642"))  # Zoll
@@ -91,6 +98,7 @@ async def _grant_roles(interaction: discord.Interaction):
     if missing:
         print(f"[verify] Rollen nicht gefunden: {missing}", flush=True)
     if not roles:
+        await _log("verify_error", interaction, "keine Rollen gefunden")
         await interaction.response.send_message(
             "❌ Die Verify-Rollen existieren nicht mehr. Bitte melde das dem Team.", ephemeral=True
         )
@@ -99,10 +107,12 @@ async def _grant_roles(interaction: discord.Interaction):
         await member.add_roles(*roles, reason="Captcha gelöst")
     except discord.Forbidden:
         print("[verify] Keine Berechtigung, Rollen zu vergeben (Rollen-Hierarchie prüfen).", flush=True)
+        await _log("verify_error", interaction, "Forbidden beim Rollen vergeben")
         await interaction.response.send_message(
             "❌ Ich darf dir die Rollen gerade nicht geben. Bitte melde das dem Team.", ephemeral=True
         )
         return
+    await _log("verify_success", interaction, "Rollen: " + ",".join(str(r.id) for r in roles))
     embed = discord.Embed(
         title="✅ Erfolgreich verifiziert!",
         description=(
@@ -126,6 +136,7 @@ class CodeModal(discord.ui.Modal, title="Captcha lösen"):
         entry = _pending.get(interaction.user.id)
         if entry is None or time.monotonic() > entry["expires"]:
             _pending.pop(interaction.user.id, None)
+            await _log("verify_expired", interaction)
             await interaction.response.send_message(
                 "⏱️ Das Captcha ist abgelaufen. Klicke im Zoll-Kanal erneut auf **Jetzt verifizieren**.",
                 ephemeral=True,
@@ -139,12 +150,14 @@ class CodeModal(discord.ui.Modal, title="Captcha lösen"):
         entry["attempts"] -= 1
         if entry["attempts"] <= 0:
             _pending.pop(interaction.user.id, None)
+            await _log("verify_locked", interaction, f"{MAX_ATTEMPTS} Fehlversuche")
             await interaction.response.send_message(
                 "❌ Falscher Code, keine Versuche mehr. Klicke erneut auf **Jetzt verifizieren** "
                 "für ein neues Captcha.",
                 ephemeral=True,
             )
         else:
+            await _log("verify_fail", interaction, f"noch {entry['attempts']} Versuch(e)")
             await interaction.response.send_message(
                 f"❌ Falscher Code. Noch **{entry['attempts']}** Versuch(e). "
                 "Du kannst auch oben ein neues Captcha anfordern.",
@@ -167,6 +180,7 @@ class CaptchaView(discord.ui.View):
     @discord.ui.button(label="Neues Captcha", emoji="🔄", style=discord.ButtonStyle.secondary)
     async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
         png = await _new_captcha(interaction.user.id)
+        await _log("captcha_refresh", interaction)
         await interaction.response.edit_message(
             embed=captcha_embed(), attachments=[_captcha_file(png)], view=self
         )
@@ -189,6 +203,7 @@ class VerifyPanelView(discord.ui.View):
             await interaction.response.send_message("✅ Du bist bereits verifiziert.", ephemeral=True)
             return
         png = await _new_captcha(member.id)
+        await _log("verify_start", interaction)
         await interaction.response.send_message(
             embed=captcha_embed(),
             file=_captcha_file(png),
@@ -241,11 +256,14 @@ class PingRolesView(discord.ui.View):
                 if member.get_role(pr.role_id) is not None:
                     await member.remove_roles(role, reason="Ping-Rolle abgewählt")
                     msg = f"🔕 Du erhältst keine **{pr.label}**-Pings mehr."
+                    await _log("ping_off", interaction, pr.key)
                 else:
                     await member.add_roles(role, reason="Ping-Rolle gewählt")
                     msg = f"🔔 Du erhältst jetzt **{pr.label}**-Pings."
+                    await _log("ping_on", interaction, pr.key)
             except discord.Forbidden:
                 print(f"[pings] Keine Berechtigung für Rolle {pr.role_id}.", flush=True)
+                await _log("ping_error", interaction, pr.key)
                 msg = "❌ Ich darf diese Rolle gerade nicht vergeben. Bitte melde das dem Team."
             await interaction.response.send_message(msg, ephemeral=True)
 

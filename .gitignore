@@ -5,3 +5,5 @@ venv/
 .venv/
 token.txt
 *.token
+data/
+*.db

@@ -1,3 +1,5 @@
+import asyncio
+import io
 import os
 import sys
 import unicodedata
@@ -6,6 +8,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
+import logdb
 import roles_system
 
 ASSETS = Path(__file__).parent / "assets"
@@ -155,6 +158,7 @@ _panels_checked = False
 
 @client.event
 async def setup_hook():
+    logdb.init()
     roles_system.register(client, tree)
     await tree.sync()
 
@@ -170,6 +174,7 @@ async def on_ready():
 
 @client.event
 async def on_member_join(member: discord.Member):
+    await logdb.alog("join", member, member.guild.id, f"Mitglied Nr. {member.guild.member_count}")
     channel = get_welcome_channel(member.guild)
     if channel is None:
         return
@@ -185,6 +190,7 @@ async def on_member_join(member: discord.Member):
 
 @client.event
 async def on_member_remove(member: discord.Member):
+    await logdb.alog("leave", member, member.guild.id, f"Mitglieder jetzt: {member.guild.member_count}")
     channel = get_leave_channel(member.guild)
     if channel is None:
         return
@@ -211,6 +217,40 @@ async def tschuess(interaction: discord.Interaction):
     await interaction.response.send_message(
         **embed_kwargs(build_leave_embed(interaction.user), LEAVE_BANNER)
     )
+
+
+@tree.command(name="logs", description="Zeigt die letzten Log-Einträge (Verify, Beitritte, Austritte, Pings).")
+@app_commands.describe(
+    anzahl="Wie viele Einträge (1-50, Standard 15)",
+    nutzer="Nur Einträge dieses Nutzers",
+    ereignis="Nur dieses Ereignis, z. B. verify_success, verify_fail, join, leave, ping_on",
+)
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def logs(
+    interaction: discord.Interaction,
+    anzahl: app_commands.Range[int, 1, 50] = 15,
+    nutzer: discord.Member | None = None,
+    ereignis: str | None = None,
+):
+    rows = await asyncio.to_thread(logdb.recent, anzahl, nutzer.id if nutzer else None, ereignis)
+    if not rows:
+        await interaction.response.send_message("Keine passenden Einträge.", ephemeral=True)
+        return
+    lines = [
+        f"{ts[:19].replace('T', ' ')} UTC | {event:<15} | {username or '?'} ({user_id}) | {details}".rstrip(" |")
+        for ts, user_id, username, event, details in rows
+    ]
+    text = "\n".join(lines)
+    stats = ", ".join(f"{event}: {n}" for event, n in await asyncio.to_thread(logdb.counts))
+    if len(text) <= 1800:
+        await interaction.response.send_message(
+            f"**Letzte {len(rows)} Einträge** (neueste zuerst)\n```\n{text}\n```\nGesamt: {stats}",
+            ephemeral=True,
+        )
+    else:
+        file = discord.File(io.BytesIO(text.encode("utf-8")), filename="logs.txt")
+        await interaction.response.send_message(f"Gesamt: {stats}", file=file, ephemeral=True)
 
 
 if __name__ == "__main__":
