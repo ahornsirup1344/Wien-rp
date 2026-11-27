@@ -7,7 +7,14 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from tickets_core import CATEGORIES, TicketStore, channel_name_for, load_percent, new_case_id
+from tickets_core import (
+    CATEGORIES,
+    TicketStore,
+    channel_name_for,
+    format_duration,
+    load_percent,
+    new_case_id,
+)
 
 PURPLE = 0x8B3DFF
 
@@ -91,12 +98,6 @@ def ticket_embed(ticket: dict, guild) -> discord.Embed:
     return embed
 
 
-class TicketView(discord.ui.View):
-    # Task 3: Buttons (Schließen, Übernehmen, Schließungs-Anfrage) kommen hierher.
-    def __init__(self):
-        super().__init__(timeout=None)
-
-
 # --- Panel ------------------------------------------------------------------------
 class TicketPanelView(discord.ui.View):
     def __init__(self):
@@ -113,13 +114,15 @@ class TicketPanelView(discord.ui.View):
         ],
     )
     async def choose(self, interaction: discord.Interaction, select: discord.ui.Select):
-        await create_ticket(interaction, select.values[0])
-        # Auswahl zurücksetzen, damit wieder der Platzhalter angezeigt wird.
-        if interaction.message is not None:
-            try:
-                await interaction.message.edit(view=TicketPanelView())
-            except discord.HTTPException:
-                pass
+        try:
+            await create_ticket(interaction, select.values[0])
+        finally:
+            # Auswahl zurücksetzen, damit wieder der Platzhalter angezeigt wird.
+            if interaction.message is not None:
+                try:
+                    await interaction.message.edit(view=TicketPanelView())
+                except discord.HTTPException:
+                    pass
 
 
 # --- Ticket erstellen ---------------------------------------------------------------
@@ -234,6 +237,305 @@ async def create_ticket(interaction: discord.Interaction, category_key: str) -> 
     await _reply(interaction, f"✅ Dein Ticket wurde erstellt: {channel.mention}")
 
 
+# --- Ticket-Buttons, Schließen und Bewertung -------------------------------------------
+MSG_GONE = "❌ Dieses Ticket ist nicht mehr im System."
+MSG_ALREADY_CLOSING = "Das Ticket wird bereits geschlossen."
+RATING_TIMEOUT = 300  # Sekunden, bis ohne Bewertung geschlossen wird
+DELETE_DELAY = 5  # Sekunden zwischen Abschlussmeldung und Löschen
+
+# Kanäle mit offener Schließungs-Anfrage bzw. laufendem Schließen. Gehen bei einem
+# Neustart verloren, das ist in Ordnung.
+_pending_requests: set[int] = set()
+_closing: set[int] = set()
+
+
+def is_team(member, ticket: dict) -> bool:
+    """Team der Ticket-Kategorie oder Administrator."""
+    if member.guild_permissions.administrator:
+        return True
+    role_id = store.role_id(ticket["category"])
+    return role_id is not None and any(role.id == role_id for role in member.roles)
+
+
+async def _say(interaction: discord.Interaction, text: str) -> None:
+    """Ephemere Antwort, egal ob die Interaktion schon beantwortet wurde."""
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+    except discord.HTTPException as exc:
+        print(f"[tickets] Antwort fehlgeschlagen: {exc}", flush=True)
+
+
+def _begin_close(channel_id: int) -> bool:
+    """Markiert den Kanal als 'wird geschlossen'. False, wenn das schon läuft."""
+    if channel_id in _closing:
+        return False
+    _closing.add(channel_id)
+    _pending_requests.discard(channel_id)
+    return True
+
+
+def _stars(rating: int) -> str:
+    return f"{'⭐' * rating} ({rating})"
+
+
+def _parse_created(value: str) -> datetime:
+    created = datetime.fromisoformat(value)
+    return created if created.tzinfo else created.replace(tzinfo=timezone.utc)
+
+
+def feedback_embed(ticket: dict, rating: int) -> discord.Embed:
+    now = datetime.now(timezone.utc)
+    try:
+        seconds = int((now - _parse_created(ticket["created_at"])).total_seconds())
+        duration = format_duration(seconds)
+    except (KeyError, TypeError, ValueError):
+        duration = "unbekannt"
+    category = CATEGORIES.get(ticket["category"])
+    embed = discord.Embed(title="Eine neue Ticket Bewertung", color=PURPLE)
+    embed.add_field(name="CaseID", value=ticket["case_id"], inline=True)
+    embed.add_field(name="Ersteller", value=f"<@{ticket['user_id']}>", inline=True)
+    embed.add_field(name="Bewertung", value=_stars(rating), inline=True)
+    embed.add_field(name="Bearbeitungszeit", value=duration, inline=True)
+    embed.add_field(name="Wann?", value=f"<t:{int(now.timestamp())}:F>", inline=True)
+    embed.add_field(
+        name="Ticket Kategorie", value=category.label if category else ticket["category"], inline=True
+    )
+    embed.set_footer(text="Wien RP • Support")
+    return embed
+
+
+async def finish_ticket(channel, ticket: dict, rating: int | None) -> None:
+    """Bewertung posten (falls vorhanden), Eintrag entfernen, Kanal nach kurzer Pause löschen."""
+    if rating is not None:
+        feedback = channel.guild.get_channel(FEEDBACK_CHANNEL_ID)
+        if feedback is None:
+            print(f"[tickets] Feedback-Kanal {FEEDBACK_CHANNEL_ID} nicht gefunden.", flush=True)
+        else:
+            try:
+                await feedback.send(embed=feedback_embed(ticket, rating))
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                print(f"[tickets] Bewertung konnte nicht gepostet werden: {exc}", flush=True)
+    try:
+        store.remove(channel.id)
+    except OSError as exc:
+        print(f"[tickets] Ticket konnte nicht aus dem Speicher entfernt werden: {exc}", flush=True)
+    _pending_requests.discard(channel.id)
+    _closing.discard(channel.id)
+    try:
+        await channel.send(f"🗑️ Dieses Ticket wird in {DELETE_DELAY} Sekunden gelöscht.")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        print(f"[tickets] Abschlussmeldung fehlgeschlagen in {channel.id}: {exc}", flush=True)
+    await asyncio.sleep(DELETE_DELAY)
+    try:
+        await channel.delete(reason="Ticket geschlossen")
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        print(f"[tickets] Kanal {channel.id} konnte nicht gelöscht werden: {exc}", flush=True)
+
+
+class _StarButton(discord.ui.Button):
+    def __init__(self, stars: int):
+        super().__init__(label=str(stars), emoji="⭐", style=discord.ButtonStyle.secondary)
+        self.stars = stars
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.view.rate(interaction, self.stars)
+
+
+class RatingView(discord.ui.View):
+    """Sterne-Auswahl für den Ersteller; ohne Klick wird nach dem Zeitlimit ohne Bewertung geschlossen."""
+
+    def __init__(self, ticket: dict):
+        super().__init__(timeout=RATING_TIMEOUT)
+        self.ticket = ticket
+        self.channel = None
+        self._done = False
+        for stars in range(1, 6):
+            self.add_item(_StarButton(stars))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.ticket["user_id"]:
+            await _say(interaction, "❌ Nur der Ersteller kann bewerten.")
+            return False
+        return True
+
+    async def rate(self, interaction: discord.Interaction, stars: int) -> None:
+        if self._done:
+            await _say(interaction, MSG_ALREADY_CLOSING)
+            return
+        self._done = True
+        self.stop()
+        try:
+            await interaction.response.edit_message(
+                content=f"Danke für deine Bewertung: {_stars(stars)}", view=None
+            )
+        except discord.HTTPException as exc:
+            print(f"[tickets] Bewertungs-Antwort fehlgeschlagen: {exc}", flush=True)
+        await finish_ticket(interaction.channel or self.channel, self.ticket, stars)
+
+    async def on_timeout(self) -> None:
+        if self._done or self.channel is None:
+            return
+        self._done = True
+        await finish_ticket(self.channel, self.ticket, None)
+
+
+async def start_close(interaction: discord.Interaction, ticket: dict) -> None:
+    """Fragt den Ersteller nach einer Bewertung. Der Kanal muss vorher mit _begin_close markiert sein."""
+    view = RatingView(ticket)
+    view.channel = interaction.channel
+    text = f"🔒 Das Ticket wird geschlossen. <@{ticket['user_id']}>, bitte bewerte den Support."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(text, view=view)
+        else:
+            await interaction.response.send_message(text, view=view)
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        print(f"[tickets] Bewertungs-Abfrage fehlgeschlagen in {ticket['channel_id']}: {exc}", flush=True)
+        _closing.discard(ticket["channel_id"])
+
+
+class TicketView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Schließen", emoji="❌", style=discord.ButtonStyle.danger, custom_id="wienrp:ticket:close"
+    )
+    async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = store.get_by_channel(interaction.channel_id)
+        if ticket is None:
+            await _say(interaction, MSG_GONE)
+            return
+        if not is_team(interaction.user, ticket):
+            if interaction.user.id == ticket["user_id"]:
+                await _say(
+                    interaction,
+                    "Du kannst diese Aktion nicht ausführen, weil du der Ticket Ersteller bist. "
+                    "Nutze die Schließungs-Anfrage.",
+                )
+            else:
+                await _say(interaction, "❌ Nur das Team kann Tickets schließen.")
+            return
+        if not _begin_close(ticket["channel_id"]):
+            await _say(interaction, MSG_ALREADY_CLOSING)
+            return
+        await start_close(interaction, ticket)
+
+    @discord.ui.button(
+        label="Übernehmen", emoji="✅", style=discord.ButtonStyle.success, custom_id="wienrp:ticket:claim"
+    )
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = store.get_by_channel(interaction.channel_id)
+        if ticket is None:
+            await _say(interaction, MSG_GONE)
+            return
+        if not is_team(interaction.user, ticket):
+            await _say(interaction, "❌ Nur das Team kann Tickets übernehmen.")
+            return
+        if ticket.get("claimed_by"):
+            await _say(interaction, f"Dieses Ticket hat bereits <@{ticket['claimed_by']}> übernommen.")
+            return
+        ticket["claimed_by"] = interaction.user.id
+        try:
+            store.save()
+        except OSError as exc:
+            print(f"[tickets] Übernahme konnte nicht gespeichert werden: {exc}", flush=True)
+        await interaction.response.edit_message(embed=ticket_embed(ticket, interaction.guild), view=self)
+        try:
+            await interaction.followup.send(
+                f"✅ {interaction.user.mention} hat das Ticket übernommen.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            print(f"[tickets] Übernahme-Hinweis fehlgeschlagen: {exc}", flush=True)
+
+    @discord.ui.button(
+        label="Schließungs-Anfrage",
+        emoji="🔔",
+        style=discord.ButtonStyle.primary,
+        custom_id="wienrp:ticket:request_close",
+    )
+    async def request_close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = store.get_by_channel(interaction.channel_id)
+        if ticket is None:
+            await _say(interaction, MSG_GONE)
+            return
+        if interaction.user.id != ticket["user_id"]:
+            await _say(interaction, "❌ Nur der Ersteller kann eine Schließungs-Anfrage stellen.")
+            return
+        if ticket["channel_id"] in _closing:
+            await _say(interaction, MSG_ALREADY_CLOSING)
+            return
+        if ticket["channel_id"] in _pending_requests:
+            await _say(interaction, "Es gibt bereits eine offene Schließungs-Anfrage.")
+            return
+        _pending_requests.add(ticket["channel_id"])
+        role_id = store.role_id(ticket["category"])
+        role = interaction.guild.get_role(role_id) if role_id is not None else None
+        text = f"🔔 {interaction.user.mention} möchte das Ticket schließen."
+        mentions = discord.AllowedMentions.none()
+        if role is not None:
+            text = f"{role.mention} {text}"
+            mentions = discord.AllowedMentions(roles=[role])
+        try:
+            await interaction.response.send_message(text, view=CloseRequestView(), allowed_mentions=mentions)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _pending_requests.discard(ticket["channel_id"])
+            print(f"[tickets] Schließungs-Anfrage fehlgeschlagen in {ticket['channel_id']}: {exc}", flush=True)
+
+
+class CloseRequestView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _team_ticket(self, interaction: discord.Interaction) -> dict | None:
+        ticket = store.get_by_channel(interaction.channel_id)
+        if ticket is None:
+            await _say(interaction, MSG_GONE)
+            return None
+        if not is_team(interaction.user, ticket):
+            await _say(interaction, "❌ Nur das Team kann das entscheiden.")
+            return None
+        return ticket
+
+    @discord.ui.button(
+        label="Bestätigen", emoji="✅", style=discord.ButtonStyle.success, custom_id="wienrp:ticket:close_confirm"
+    )
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = await self._team_ticket(interaction)
+        if ticket is None:
+            return
+        if not _begin_close(ticket["channel_id"]):
+            await _say(interaction, MSG_ALREADY_CLOSING)
+            return
+        try:
+            await interaction.response.edit_message(
+                content=f"✅ Schließungs-Anfrage von {interaction.user.mention} bestätigt.",
+                view=None,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            print(f"[tickets] Bestätigung konnte nicht angezeigt werden: {exc}", flush=True)
+        await start_close(interaction, ticket)
+
+    @discord.ui.button(
+        label="Ablehnen", emoji="❌", style=discord.ButtonStyle.danger, custom_id="wienrp:ticket:close_deny"
+    )
+    async def deny(self, interaction: discord.Interaction, button: discord.ui.Button):
+        ticket = await self._team_ticket(interaction)
+        if ticket is None:
+            return
+        _pending_requests.discard(ticket["channel_id"])
+        await interaction.response.edit_message(
+            content=f"❌ Die Schließungs-Anfrage wurde von {interaction.user.mention} abgelehnt.",
+            view=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
 # --- Panel posten und Anbindung --------------------------------------------------------
 async def ensure_all_panels(client: discord.Client) -> None:
     """Postet das Ticket-Panel, wenn es im Kanal noch keins gibt (kein Doppelpost bei Neustart)."""
@@ -267,3 +569,5 @@ def register(client: discord.Client, tree: app_commands.CommandTree) -> None:
         await interaction.response.send_message("✅ Panel gepostet.", ephemeral=True)
 
     client.add_view(TicketPanelView())
+    client.add_view(TicketView())
+    client.add_view(CloseRequestView())

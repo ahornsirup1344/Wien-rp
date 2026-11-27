@@ -5,6 +5,7 @@ from tickets_core import (
     CATEGORIES,
     TicketStore,
     channel_name_for,
+    format_duration,
     is_support_time,
     load_percent,
     new_case_id,
@@ -111,3 +112,16 @@ def test_load_percent():
     assert load_percent(0, 5) == 0
     assert load_percent(2, 5) == 40
     assert load_percent(5, 5) == 100
+
+
+def test_duration_format():
+    assert format_duration(54) == "54s"
+    assert format_duration(9330) == "2h 35m 30s"
+
+
+def test_duration_format_edges():
+    assert format_duration(0) == "0s"
+    assert format_duration(60) == "1m"
+    assert format_duration(3600) == "1h"
+    assert format_duration(3661) == "1h 1m 1s"
+    assert format_duration(-5) == "0s"

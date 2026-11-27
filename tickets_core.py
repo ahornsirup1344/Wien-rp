@@ -20,7 +20,7 @@ class Category:
     key: str
     label: str
     description: str
-    limit: int  # maximal offene Tickets pro Mitglied in dieser Kategorie
+    limit: int  # maximal gleichzeitig offene Tickets in dieser Kategorie (alle Mitglieder zusammen)
 
 
 CATEGORIES: dict[str, Category] = {
@@ -158,3 +158,19 @@ def load_percent(open_count: int, limit: int) -> int:
     if limit <= 0:
         return 100
     return min(100, round(open_count / limit * 100))
+
+
+# --- Dauer -------------------------------------------------------------------
+def format_duration(seconds: int) -> str:
+    """Sekunden als '2h 35m 30s'; Nullanteile entfallen, 0 ergibt '0s'."""
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if secs or not parts:
+        parts.append(f"{secs}s")
+    return " ".join(parts)
