@@ -21,6 +21,9 @@ WELCOME_CHANNEL_ID = os.environ.get("WELCOME_CHANNEL_ID", "1513926561081069639")
 
 ROT_WEISS_ROT = 0xED2939
 
+# Nach wie vielen Sekunden die Ping-Nachricht gelöscht wird.
+PING_DELETE_AFTER = 5
+
 intents = discord.Intents.default()
 intents.members = True  # Für on_member_join. Im Developer Portal "Server Members Intent" aktivieren!
 
@@ -104,8 +107,9 @@ async def on_member_join(member: discord.Member):
     if channel is None:
         return
     try:
+        # Ping als eigene Nachricht, die sich nach kurzer Zeit selbst löscht.
+        await channel.send(member.mention, delete_after=PING_DELETE_AFTER)
         await channel.send(
-            content=member.mention,
             embed=build_welcome_embed(member, member.guild),
             file=banner_file(),
         )
