@@ -144,3 +144,89 @@ def test_child_view_timeout_ignores_http_errors():
         await view.on_timeout()  # darf nicht werfen
 
     asyncio.run(run())
+
+
+# --- Status-Embed (Look des bisherigen PowerBot-Status) -----------------------------------
+from datetime import datetime  # noqa: E402
+
+from tickets_core import VIENNA  # noqa: E402
+
+
+def status_guild(role=None, icon=True):
+    return SimpleNamespace(
+        name="New Wien Rp",
+        icon=SimpleNamespace(url="https://cdn.example/icon.png") if icon else None,
+        get_role=lambda role_id: role if role is not None and role.id == role_id else None,
+    )
+
+
+def team_role(member_count=2, role_id=5):
+    role = fake_role(role_id)
+    role.members = [SimpleNamespace(mention=f"<@{i}>") for i in range(1, member_count + 1)]
+    return role
+
+
+FRIDAY_EVENING = datetime(2026, 11, 27, 22, 0, 0, tzinfo=VIENNA)  # Freitag ist bis 00:00 Support-Zeit
+
+
+def test_percent_text():
+    assert ts._percent_text(0) == "0,0 %"
+    assert ts._percent_text(40) == "40,0 %"
+    assert ts._percent_text(100) == "100,0 %"
+
+
+def test_status_embed_matches_powerbot_layout(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "store", TicketStore(tmp_path / "tickets.json"))
+    ts.store.set_roles("general", 5)
+    embed = ts.status_embed(status_guild(team_role()), now=FRIDAY_EVENING)
+
+    assert embed.title == "🎫 New Wien Rp | Support-Infos:"
+    assert embed.color.value == ts.STATUS_COLOR
+    assert embed.thumbnail.url == "https://cdn.example/icon.png"
+    assert embed.footer.text == "powered by Wien RP Bot | Zuletzt aktualisiert: 27.11.2026 22:00:00"
+    text = embed.description
+    assert "👥 **Support Rolle:**\n<@&5>" in text
+    assert "⏱️ **Support Auslastung:**" in text
+    assert "📶 • Allgemeines Ticket `0,0 %`" in text
+    assert "📶 • Leitungsebene `0,0 %`" in text
+    assert "🧑‍💼 **__TEAM:__**\n<@1>, <@2>" in text
+    assert f"📋 **VOICE-SUPPORT:**\n🔊 <#{ts.cfg_waiting_room_id()}> 🟢" in text
+    assert "⏱️ **Montag:** 16:00–20:00 Uhr" in text
+    assert "⏱️ **Freitag:** 16:00–00:00 Uhr" in text
+    assert "⏱️ **Sonntag:** 08:00–20:00 Uhr" in text
+    assert len(text) < 4096
+
+
+def test_status_embed_without_role_icon_and_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "store", TicketStore(tmp_path / "tickets.json"))
+    embed = ts.status_embed(status_guild(icon=False), now=datetime(2026, 11, 23, 10, 0, tzinfo=VIENNA))  # Mo 10:00
+    assert "noch nicht eingerichtet" in embed.description
+    assert "**__TEAM:__**\n—" in embed.description
+    assert "🔴" in embed.description  # Montag erst ab 16:00
+    assert embed.thumbnail.url is None
+
+
+def test_status_embed_caps_team_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "store", TicketStore(tmp_path / "tickets.json"))
+    ts.store.set_roles("general", 5)
+    embed = ts.status_embed(status_guild(team_role(member_count=ts.MAX_TEAM_LISTED + 3)), now=FRIDAY_EVENING)
+    assert "+3 weitere" in embed.description
+    assert f"<@{ts.MAX_TEAM_LISTED}>" in embed.description
+    assert f"<@{ts.MAX_TEAM_LISTED + 1}>" not in embed.description
+
+
+def test_status_embed_ignores_everyone_role(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "store", TicketStore(tmp_path / "tickets.json"))
+    ts.store.set_roles("general", 5)
+    everyone = fake_role(5, default=True)
+    everyone.members = [SimpleNamespace(mention="<@1>")]
+    embed = ts.status_embed(status_guild(everyone), now=FRIDAY_EVENING)
+    assert "noch nicht eingerichtet" in embed.description
+    assert "<@1>" not in embed.description
+
+
+def test_is_status_embed():
+    assert ts.is_status_embed(discord.Embed(title="🎫 New Wien Rp | Support-Infos:"))
+    assert ts.is_status_embed(discord.Embed(title="🎫 Support-Infos"))  # erste Version
+    assert not ts.is_status_embed(discord.Embed(title=ts.TICKET_PANEL_TITLE))
+    assert not ts.is_status_embed(discord.Embed())

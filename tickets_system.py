@@ -39,10 +39,13 @@ WAITING_ROOM_CHANNEL_ID = int(os.environ.get("TICKET_WAITING_ROOM_ID", "15139265
 # Das sind nur die Standardwerte: zur Laufzeit gelten die per /ticket-config gespeicherten (cfg_*-Funktionen).
 
 TICKET_PANEL_TITLE = "🎫 SUPPORT"
-STATUS_TITLE = "🎫 Support-Infos"
+STATUS_TITLE_SUFFIX = "| Support-Infos:"  # Titel: "🎫 <Servername> | Support-Infos:"
+_LEGACY_STATUS_TITLE = "🎫 Support-Infos"  # Titel der ersten Version, wird weiter erkannt
+STATUS_COLOR = 0x2F6FEB  # Blau wie das bisherige Support-Status-Embed
 STATUS_INTERVAL_MINUTES = 5
 MAX_TEAM_LISTED = 15
 BANNER = Path(__file__).parent / "assets" / "support.png"
+STATUS_BANNER = Path(__file__).parent / "assets" / "status.png"  # optionales Bild unten im Status-Embed
 
 # Pfad per Umgebungsvariable TICKETS_DATA_PATH änderbar (Standard: data/tickets.json).
 # Achtung bei Altare: Dateien im Projektordner werden bei einem Deployment ersetzt.
@@ -684,23 +687,35 @@ class CloseRequestView(discord.ui.View):
 
 
 # --- Status (Support-Infos) und Warteraum ---------------------------------------------
+def is_status_embed(embed: discord.Embed) -> bool:
+    """Erkennt das Status-Embed des Bots (auch den Titel der ersten Version)."""
+    title = embed.title or ""
+    return title.endswith(STATUS_TITLE_SUFFIX) or title == _LEGACY_STATUS_TITLE
+
+
+def _percent_text(percent: int) -> str:
+    return f"{percent:.1f}".replace(".", ",") + " %"  # 0 -> "0,0 %"
+
+
+_STATUS_SEPARATOR = "━━━━━━━━━━━━━━━━━━━━"
+
+
 def status_embed(guild: discord.Guild, now: datetime | None = None) -> discord.Embed:
+    """Support-Infos im Look des bisherigen PowerBot-Status (blau, Logo, Abschnitte mit Symbolen)."""
     now = now.astimezone(VIENNA) if now is not None else datetime.now(VIENNA)
-    embed = discord.Embed(title=STATUS_TITLE, color=PURPLE)
 
     role_id = store.role_id("general")
     role = guild.get_role(role_id) if role_id is not None else None
     if role is not None and team_role_problem(role) is not None:
         role = None  # @everyone/verwaltete Rolle nicht anzeigen (und nicht alle Mitglieder als Team listen)
-    embed.add_field(
-        name="Support Rolle", value=role.mention if role else "noch nicht eingerichtet", inline=False
-    )
 
-    lines = []
+    lines = ["👥 **Support Rolle:**", role.mention if role else "noch nicht eingerichtet", ""]
+
+    lines.append("⏱️ **Support Auslastung:**")
     for category in CATEGORIES.values():
         percent = load_percent(len(store.open_tickets(category.key)), cfg_limit(category.key))
-        lines.append(f"• {category.label} {percent} %")
-    embed.add_field(name="Support Auslastung", value="\n".join(lines), inline=False)
+        lines.append(f"📶 • {category.label} `{_percent_text(percent)}`")
+    lines += ["", _STATUS_SEPARATOR, ""]
 
     members = role.members if role else []
     if members:
@@ -709,13 +724,26 @@ def status_embed(guild: discord.Guild, now: datetime | None = None) -> discord.E
             team += f" +{len(members) - MAX_TEAM_LISTED} weitere"
     else:
         team = "—"
-    embed.add_field(name="Team", value=team, inline=False)
+    lines += ["🧑‍💼 **__TEAM:__**", team, "", _STATUS_SEPARATOR, ""]
 
     hours = cfg_hours()
     dot = "🟢" if is_support_time(now, hours) else "🔴"
-    embed.add_field(name="Voice-Support", value=f"<#{cfg_waiting_room_id()}> {dot}", inline=False)
-    embed.add_field(name="Support-Zeiten", value="\n".join(support_hours_lines(hours)), inline=False)
-    embed.set_footer(text=f"Wien RP Bot • Zuletzt aktualisiert: {now:%d.%m.%Y %H:%M:%S}")
+    lines += ["📋 **VOICE-SUPPORT:**", f"🔊 <#{cfg_waiting_room_id()}> {dot}", ""]
+    for line in support_hours_lines(hours):
+        day, _, times = line.partition(": ")
+        lines.append(f"⏱️ **{day}:** {times}")
+
+    embed = discord.Embed(
+        title=f"🎫 {guild.name} {STATUS_TITLE_SUFFIX}",
+        description="\n".join(lines),
+        color=STATUS_COLOR,
+    )
+    icon = getattr(guild, "icon", None)
+    if icon is not None:
+        embed.set_thumbnail(url=icon.url)
+    if STATUS_BANNER.exists():
+        embed.set_image(url=f"attachment://{STATUS_BANNER.name}")
+    embed.set_footer(text=f"powered by Wien RP Bot | Zuletzt aktualisiert: {now:%d.%m.%Y %H:%M:%S}")
     return embed
 
 
@@ -747,12 +775,14 @@ async def _update_status_locked(client: discord.Client) -> None:
                 if (
                     message.author.id == client.user.id
                     and message.embeds
-                    and message.embeds[0].title == STATUS_TITLE
+                    and is_status_embed(message.embeds[0])
                 ):
                     existing = message
                     break
             if existing is not None:
-                await existing.edit(embed=embed)
+                await existing.edit(embed=embed)  # Anhänge (Bild unten) bleiben bei einem Edit erhalten
+            elif STATUS_BANNER.exists():
+                await channel.send(embed=embed, file=discord.File(STATUS_BANNER, filename=STATUS_BANNER.name))
             else:
                 await channel.send(embed=embed)
         except discord.Forbidden:
