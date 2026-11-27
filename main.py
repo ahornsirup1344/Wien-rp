@@ -14,9 +14,10 @@ TOKEN = os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN")
 # (Emojis und Trennzeichen im Namen stören nicht, z. B. "🛂｜einreisen").
 WELCOME_CHANNEL_NAME = "einreisen"
 
-# Optional: feste Kanal-ID, hat Vorrang vor der Namenssuche.
+# Feste ID des Einreisen-Kanals, hat Vorrang vor der Namenssuche. Lässt sich per
+# Umgebungsvariable WELCOME_CHANNEL_ID überschreiben.
 # Ohne Treffer wird zuletzt der System-Kanal des Servers genutzt.
-WELCOME_CHANNEL_ID = os.environ.get("WELCOME_CHANNEL_ID")
+WELCOME_CHANNEL_ID = os.environ.get("WELCOME_CHANNEL_ID", "1513926561081069639")
 
 ROT_WEISS_ROT = 0xED2939
 
