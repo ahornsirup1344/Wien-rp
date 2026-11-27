@@ -53,7 +53,7 @@ git push origin main
 - **Laufzeit:** Python 3.13
 - **Installationsbefehl:** `pip install -r requirements.txt`
 - **Build-Befehl:** leer
-- **Startbefehl:** `python bot.py`
+- **Startbefehl:** `python main.py`
 - **Bei einem Push:** Automatisch deployen
 - **Umgebungsvariablen:** `DISCORD_TOKEN` (nur in der Altare-Konsole eintragen)
 
@@ -61,4 +61,4 @@ git push origin main
 
 - Den Discord-Token **nie** ins Repo committen. Er gehört nur in die Umgebungsvariablen bei Altare.
 - Lokal den Token in einer `.env` halten und diese per `.gitignore` ausschließen.
-- Der Bot braucht eine `requirements.txt` und die Startdatei `bot.py` im Hauptordner, sonst schlägt das Deploy fehl.
+- Der Bot braucht eine `requirements.txt` und die Startdatei `main.py` im Hauptordner, sonst schlägt das Deploy fehl.
