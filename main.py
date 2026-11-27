@@ -5,11 +5,13 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-BANNER_PATH = Path(__file__).parent / "assets" / "willkommen.png"
-BANNER_NAME = "willkommen.png"
+ASSETS = Path(__file__).parent / "assets"
+WELCOME_BANNER = ASSETS / "willkommen.png"
+LEAVE_BANNER = ASSETS / "tschuess.png"  # Optional: ohne Datei kommt der Abschied ohne Banner.
 
 TOKEN = os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN")
 
+# --- Kanäle ---------------------------------------------------------------
 # Die Willkommensnachricht geht in den Kanal, dessen Name "einreisen" enthält
 # (Emojis und Trennzeichen im Namen stören nicht, z. B. "🛂｜einreisen").
 WELCOME_CHANNEL_NAME = "einreisen"
@@ -19,18 +21,25 @@ WELCOME_CHANNEL_NAME = "einreisen"
 # Ohne Treffer wird zuletzt der System-Kanal des Servers genutzt.
 WELCOME_CHANNEL_ID = os.environ.get("WELCOME_CHANNEL_ID", "1513926561081069639")
 
+# Die Abschiedsnachricht geht in den Kanal, dessen Name "ausgereis" enthält
+# (passt auf "ausgereist" und "ausgereisst"). Optional per LEAVE_CHANNEL_ID festlegen.
+# Ohne Treffer wird nichts gesendet.
+LEAVE_CHANNEL_NAME = "ausgereis"
+LEAVE_CHANNEL_ID = os.environ.get("LEAVE_CHANNEL_ID")
+
 ROT_WEISS_ROT = 0xED2939
 
 # Nach wie vielen Sekunden die Ping-Nachricht gelöscht wird.
 PING_DELETE_AFTER = 5
 
 intents = discord.Intents.default()
-intents.members = True  # Für on_member_join. Im Developer Portal "Server Members Intent" aktivieren!
+intents.members = True  # Für on_member_join/remove. Im Developer Portal "Server Members Intent" aktivieren!
 
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
 
 
+# --- Embeds ---------------------------------------------------------------
 def build_welcome_embed(member: discord.abc.User, guild: discord.Guild) -> discord.Embed:
     embed = discord.Embed(
         title="🇦🇹 Willkommen auf Wien RP! 🇦🇹",
@@ -69,28 +78,70 @@ def build_welcome_embed(member: discord.abc.User, guild: discord.Guild) -> disco
         ),
         inline=False,
     )
-    embed.set_image(url=f"attachment://{BANNER_NAME}")
+    embed.set_image(url=f"attachment://{WELCOME_BANNER.name}")
     embed.set_thumbnail(url=member.display_avatar.url)
     embed.set_footer(text=f"Viel Spaß auf Wien RP! 🇦🇹 • Du bist Mitglied Nr. {guild.member_count}")
     return embed
 
 
-def banner_file() -> discord.File:
+def build_leave_embed(member: discord.abc.User) -> discord.Embed:
+    # Kein Ping im Text: Die Person hat den Server schon verlassen.
+    embed = discord.Embed(
+        title="👋 Auf Wiedersehen und bis bald auf Wien RP! 🇦🇹",
+        description=(
+            f"Vielen Dank, dass du heute Teil von Wien RP warst, **{member.display_name}**.\n\n"
+            "Wir hoffen, du hattest spannende RP-Erlebnisse, interessante Begegnungen "
+            "und jede Menge Spaß auf unserem Server. Deine Geschichten und dein Roleplay "
+            "machen unsere Community zu etwas Besonderem.\n\n"
+            "💙 Wir freuen uns darauf, dich bald wieder in Wien begrüßen zu dürfen.\n\n"
+            "Bis zum nächsten Mal und pass auf dich auf!"
+        ),
+        color=ROT_WEISS_ROT,
+    )
+    if LEAVE_BANNER.exists():
+        embed.set_image(url=f"attachment://{LEAVE_BANNER.name}")
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(text="Dein Wien RP Team 🇦🇹")
+    return embed
+
+
+def banner_file(path: Path):
     # Pro Nachricht ein neues File-Objekt, ein File kann nur einmal gesendet werden.
-    return discord.File(BANNER_PATH, filename=BANNER_NAME)
+    # Fehlt das Bild, wird einfach ohne Banner gesendet.
+    if not path.exists():
+        return None
+    return discord.File(path, filename=path.name)
 
 
-def get_welcome_channel(guild: discord.Guild):
-    if WELCOME_CHANNEL_ID and WELCOME_CHANNEL_ID.isdigit():
-        channel = guild.get_channel(int(WELCOME_CHANNEL_ID))
+# --- Kanäle finden --------------------------------------------------------
+def find_channel(guild: discord.Guild, channel_id, name_part: str):
+    if channel_id and str(channel_id).isdigit():
+        channel = guild.get_channel(int(channel_id))
         if channel is not None:
             return channel
     for channel in guild.text_channels:
-        if WELCOME_CHANNEL_NAME in channel.name.lower():
+        if name_part in channel.name.lower():
             return channel
-    return guild.system_channel
+    return None
 
 
+def get_welcome_channel(guild: discord.Guild):
+    return find_channel(guild, WELCOME_CHANNEL_ID, WELCOME_CHANNEL_NAME) or guild.system_channel
+
+
+def get_leave_channel(guild: discord.Guild):
+    return find_channel(guild, LEAVE_CHANNEL_ID, LEAVE_CHANNEL_NAME)
+
+
+def embed_kwargs(embed: discord.Embed, banner: Path) -> dict:
+    kwargs = {"embed": embed}
+    file = banner_file(banner)
+    if file is not None:
+        kwargs["file"] = file
+    return kwargs
+
+
+# --- Events ---------------------------------------------------------------
 @client.event
 async def setup_hook():
     await tree.sync()
@@ -110,20 +161,39 @@ async def on_member_join(member: discord.Member):
         # Ping als eigene Nachricht, die sich nach kurzer Zeit selbst löscht.
         await channel.send(member.mention, delete_after=PING_DELETE_AFTER)
         await channel.send(
-            embed=build_welcome_embed(member, member.guild),
-            file=banner_file(),
+            **embed_kwargs(build_welcome_embed(member, member.guild), WELCOME_BANNER)
         )
     except discord.Forbidden:
         print(f"Keine Berechtigung, im Kanal {channel} zu schreiben.", flush=True)
 
 
+@client.event
+async def on_member_remove(member: discord.Member):
+    channel = get_leave_channel(member.guild)
+    if channel is None:
+        return
+    try:
+        await channel.send(**embed_kwargs(build_leave_embed(member), LEAVE_BANNER))
+    except discord.Forbidden:
+        print(f"Keine Berechtigung, im Kanal {channel} zu schreiben.", flush=True)
+
+
+# --- Vorschau-Commands (nur Admins) ---------------------------------------
 @tree.command(name="willkommen", description="Zeigt die Willkommensnachricht als Vorschau.")
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 async def willkommen(interaction: discord.Interaction):
     await interaction.response.send_message(
-        embed=build_welcome_embed(interaction.user, interaction.guild),
-        file=banner_file(),
+        **embed_kwargs(build_welcome_embed(interaction.user, interaction.guild), WELCOME_BANNER)
+    )
+
+
+@tree.command(name="tschuess", description="Zeigt die Abschiedsnachricht als Vorschau.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def tschuess(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        **embed_kwargs(build_leave_embed(interaction.user), LEAVE_BANNER)
     )
 
 
